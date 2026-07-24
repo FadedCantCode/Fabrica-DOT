@@ -562,18 +562,47 @@ _HTML = r"""<!doctype html>
 <meta name="viewport" content="width=device-width,initial-scale=1">
 <title>DOT · Fabrica</title>
 <link rel="preconnect" href="https://fonts.googleapis.com">
-<link href="https://fonts.googleapis.com/css2?family=Fragment+Mono&family=Press+Start+2P&display=swap" rel="stylesheet">
+<link href="https://fonts.googleapis.com/css2?family=Pixelify+Sans:wght@400;500;600;700&family=Geist:wght@400;500;600;700&family=Geist+Mono:wght@400;500;600&display=swap" rel="stylesheet">
 <style>
 *{margin:0;padding:0;box-sizing:border-box}
 :root{
-  /* ── Fictional Typeface 設計語言移植:flat 色塊 / 零陰影 / pill 形狀 / 暴力字級跳躍 / 彈性動效 ── */
-  --bg:#0A0908;--bg1:#0F0D0A;--bg2:#171310;
-  --line:#2A241C;--line-soft:#1C1812;
-  --rust:#FF6B3D;--rust-deep:#D9501F;
-  --gold:#FFC93C;--sage:#5EE291;--rose:#FF5C7A;
-  --ink:#F5F0E8;--ink-soft:#B8AFA0;--ink-mute:#5C5347;--ink-faint:#332D24;
-  --mono:'Fragment Mono',monospace;--pixel:'Press Start 2P',monospace;
-  --bounce:cubic-bezier(.34,1.56,.64,1);
+  /* ── Fabrica Design System — DOT dark mapping ──────────────────
+     Fonts: official Fabrica stack (Pixelify Sans display, Geist Mono terminal)
+     Colors: aligned with colors.css + pop.css tokens, inverted for dark terminal
+     Motion: --ease-out-expressive + --ease-ios from motion.css
+  ─────────────────────────────────────────────────────────────── */
+
+  /* Surfaces — warm near-black (Fabrica --ink #18140f family) */
+  --bg:#18140f;--bg1:#1f1a13;--bg2:#2a2218;
+  --line:rgba(245,241,230,.10);--line-soft:rgba(245,241,230,.06);
+
+  /* Accents — official Fabrica tokens */
+  --rust:#e8552f;          /* --measured from colors.css, the rust accent */
+  --rust-deep:#c43a1a;     /* pressed/hover state */
+  --gold:#ffe23d;          /* --pop-yellow from pop.css (sparkle/action) */
+  --spark:#f5e08a;         /* --pill-yellow from colors.css (subtler warm glow) */
+  --sage:#1fa85b;          /* --pop-green from pop.css */
+  --rose:#f84ba0;          /* --pop-pink from pop.css */
+
+  /* Ink — warm paper hierarchy (Fabrica --bg family, inverted) */
+  --ink:#f5f1e6;           /* --bg from colors.css (warm cream as light text) */
+  --ink-soft:#c4bbaf;
+  --ink-mute:#6b6055;
+  --ink-faint:#3a3028;
+
+  /* Typography — official Fabrica font stack */
+  --mono:'Geist Mono','Geist',ui-monospace,'SF Mono',monospace;
+  --pixel:'Pixelify Sans','Geist',ui-sans-serif,monospace;
+  --sans:'Geist',ui-sans-serif,system-ui,sans-serif;
+
+  /* Motion — from motion.css */
+  --bounce:cubic-bezier(0.16,1,0.3,1);  /* --ease-out-expressive */
+  --spring:cubic-bezier(0.2,0.8,0.2,1); /* --ease-ios */
+  --dur-fast:0.18s;
+  --dur-base:0.3s;
+
+  /* Radius — from spacing.css */
+  --r-sm:8px;--r-base:12px;--r-pill:999px;
 }
 html,body{height:100%;overflow:hidden}
 body{background:var(--bg);color:var(--ink);font-family:var(--mono);font-size:13px;
@@ -581,9 +610,9 @@ body{background:var(--bg);color:var(--ink);font-family:var(--mono);font-size:13p
 
 /* ── BRAND: 暴力字級跳躍,單一字體用到底但尺度誇張 ── */
 .brand{flex-shrink:0;padding:18px 24px 10px;display:flex;align-items:baseline;gap:12px;position:relative}
-.brand-name{font-family:var(--pixel);font-size:26px;color:var(--rust);letter-spacing:-.01em;position:relative}
-.brand-spark{position:absolute;top:-6px;right:-14px;color:var(--gold);font-size:11px;transform:rotate(12deg);user-select:none}
-.brand-tag{font-size:10px;color:var(--ink-mute);letter-spacing:.16em;text-transform:uppercase;
+.brand-name{font-family:var(--pixel);font-size:2rem;font-weight:700;color:var(--rust);letter-spacing:0.01em;position:relative}
+.brand-spark{position:absolute;top:-8px;right:-16px;color:var(--spark);font-size:12px;animation:dotSpark 2.4s ease-in-out infinite;display:inline-block;user-select:none}
+.brand-tag{font-family:var(--mono);font-size:10px;color:var(--ink-mute);letter-spacing:.16em;text-transform:uppercase;
   background:var(--bg2);border:1px solid var(--line);border-radius:999px;padding:3px 10px}
 
 /* ── TERMINAL OUTPUT ── */
@@ -664,8 +693,9 @@ body{background:var(--bg);color:var(--ink);font-family:var(--mono);font-size:13p
   transition:border-color .25s var(--bounce),background .25s}
 .input-border.agent{border-color:var(--rust);background:rgba(255,107,61,.06)}
 .input-border.busy{animation:pulse 1s var(--bounce) infinite}
+@keyframes dotSpark{0%,100%{transform:rotate(8deg) scale(1)}50%{transform:rotate(16deg) scale(1.12)}}
 @keyframes pulse{0%,100%{border-color:var(--rust)}50%{border-color:var(--gold)}}
-.mode-chr{font-family:var(--pixel);color:var(--rust);font-size:12px;flex-shrink:0;margin-top:2px;
+.mode-chr{font-family:var(--pixel);color:var(--rust);font-size:14px;flex-shrink:0;margin-top:3px;
   transition:transform .3s var(--bounce)}
 #inp{flex:1;background:none;border:none;outline:none;color:var(--ink);font-family:var(--mono);
   font-size:13px;resize:none;max-height:120px;caret-color:var(--rust);line-height:1.55}
