@@ -575,6 +575,7 @@ _HTML = r"""<!doctype html>
   /* Surfaces — warm near-black (Fabrica --ink #18140f family) */
   --bg:#18140f;--bg1:#1f1a13;--bg2:#2a2218;
   --line:rgba(245,241,230,.10);--line-soft:rgba(245,241,230,.06);
+  --line-strong:rgba(245,241,230,.18);
 
   /* Accents — official Fabrica tokens */
   --rust:#e8552f;          /* --measured from colors.css, the rust accent */
@@ -583,12 +584,20 @@ _HTML = r"""<!doctype html>
   --spark:#f5e08a;         /* --pill-yellow from colors.css (subtler warm glow) */
   --sage:#1fa85b;          /* --pop-green from pop.css */
   --rose:#f84ba0;          /* --pop-pink from pop.css */
+  --pill-lavender:#ddd6f5; /* from colors.css — OBS border accent */
 
   /* Ink — warm paper hierarchy (Fabrica --bg family, inverted) */
   --ink:#f5f1e6;           /* --bg from colors.css (warm cream as light text) */
   --ink-soft:#c4bbaf;
   --ink-mute:#6b6055;
   --ink-faint:#3a3028;
+
+  /* Semantic aliases — matches Fabrica token names used in DOT_Terminal_dc.html */
+  --text-strong:var(--ink);
+  --text-body:var(--ink-soft);
+  --text-caption:var(--ink-mute);
+  --surface-card:var(--bg1);
+  --surface-sunken:var(--bg2);
 
   /* Typography — official Fabrica font stack */
   --mono:'Geist Mono','Geist',ui-monospace,'SF Mono',monospace;
@@ -633,41 +642,65 @@ body{background:var(--bg);color:var(--ink);font-family:var(--mono);font-size:13p
 .msg-err .mtag{background:var(--rose);color:var(--bg)}
 .msg-err .mc{color:var(--rose)}
 
-/* ── AGENT STEPS: 三層視覺層次 ── */
-/* THINK: 輕盈的「思考泡泡」,不搶奪注意力 */
-.msg-thought .mtag{background:transparent;color:var(--gold);border:1px solid rgba(255,201,60,.35);font-size:8px;letter-spacing:.06em}
-.msg-thought .mc{color:var(--ink-mute);font-size:11.5px;font-style:italic;opacity:.85}
-/* RUN: 行動最醒目,橘色標籤 + 白色文字 */
-.msg-action .mtag{background:var(--rust);color:var(--bg);font-size:9px;letter-spacing:.04em}
-.msg-action .mc{color:var(--ink);font-size:12.5px;font-weight:500}
+/* ── AGENT STEPS — ported from DOT_Terminal_dc.html metaFor() ── */
+
+/* USER */
+.msg-user .mtag{background:var(--surface-sunken);color:var(--text-body);border:1px solid var(--line)}
+.msg-user .mc{color:var(--text-body)}
+
+/* DOT (chat) */
+.msg-dot .mtag{background:var(--rust);color:#fff;border:none}
+.msg-dot .mc{color:var(--text-strong)}
+
+/* SYS */
+.msg-sys .mtag{background:transparent;color:var(--text-caption);border:none}
+.msg-sys .mc{color:var(--text-caption);font-size:11.5px}
+
+/* ERR */
+.msg-err .mtag{background:transparent;color:var(--rust);border:1px solid var(--rust)}
+.msg-err .mc{color:var(--rust)}
+
+/* THINK — italic, caption color, transparent pill w/ yellow border */
+.msg-thought .mtag{background:transparent;color:var(--text-body);border:1px solid var(--spark);font-size:8px;letter-spacing:.06em}
+.msg-thought .mc{color:var(--text-caption);font-size:11.5px;font-style:italic}
+
+/* RUN — accent pill, tool-name bold accent, tool-input body color */
+.msg-action .mtag{background:var(--rust);color:#fff;border:none;font-size:9px;letter-spacing:.04em}
+.msg-action .mc{color:var(--text-strong);font-size:13px}
 .msg-action .mc .tool-name{color:var(--rust);font-weight:700}
-.msg-action .mc .tool-input{color:var(--ink-soft)}
-/* OBS: 觀測結果左邊框 + 翠綠標籤 */
-.msg-obs{position:relative}
-.msg-obs::before{content:'';position:absolute;left:52px;top:4px;bottom:4px;width:2px;
-  background:rgba(94,226,145,.25);border-radius:2px}
-.msg-obs .mtag{background:rgba(94,226,145,.15);color:var(--sage);border:1px solid rgba(94,226,145,.3);font-size:8px}
-.msg-obs .mc{color:var(--ink-soft);font-size:12px;padding-left:6px}
-/* FINAL: 最終答案最重 */
-.msg-final .mtag{background:var(--rust);color:var(--bg)}
-.msg-final .mc{color:var(--ink);font-size:13px;line-height:1.7}
-/* 步驟間距:相鄰的 THINK+RUN+OBS 視為同一步 */
-.msg-thought+.msg-action,.msg-action+.msg-obs{margin-top:-2px}
-.msg-obs+.msg-thought,.msg-obs+.msg-final,.msg-obs+.msg-sys{margin-top:4px}
+.msg-action .mc .tool-arrow{color:var(--text-caption)}
+.msg-action .mc .tool-input{color:var(--text-body)}
 
-/* ── STATUS BAR: pill 徽章取代純文字 ── */
+/* OBS — lavender pill, left border on row (applied via .msg-obs class on outer div) */
+.msg-obs .mtag{background:var(--surface-sunken);color:var(--text-body);border:1px solid var(--pill-lavender);font-size:8px}
+.msg-obs .mc{color:var(--text-body);font-size:12px}
+/* OBS rows: left lavender border + indent past timestamp (42px) */
+div.msg.msg-obs{border-left:2px solid var(--pill-lavender);padding-left:8px;margin-left:42px}
+
+/* FINAL — accent pill, heavier text, more vertical padding */
+.msg-final .mtag{background:var(--rust);color:#fff;border:none}
+.msg-final .mc{color:var(--text-strong);font-size:13.5px;font-weight:600;line-height:1.7}
+div.msg.msg-final{padding:10px 0}
+
+/* Step spacing — collapse THINK+RUN+OBS into one visual unit */
+.msg-thought+.msg-action,.msg-action+.msg-obs{margin-top:-1px}
+.msg-obs+.msg-thought,.msg-obs+.msg-final,.msg-obs+.msg-sys{margin-top:6px}
+
+/* ── STATUS BAR — surface-sunken background per reference ── */
 .statusbar{flex-shrink:0;padding:8px 24px;display:flex;gap:7px;align-items:center;flex-wrap:wrap;
-  border-top:1px solid var(--line);background:var(--bg1)}
+  border-top:1px solid var(--line);background:var(--surface-sunken)}
 .sb-pill{font-size:10px;padding:3px 10px;border-radius:999px;border:1px solid var(--line);
-  color:var(--ink-mute);background:var(--bg2);font-weight:600;letter-spacing:.02em}
-.sb-pill.on{background:var(--rust);color:var(--bg);border-color:var(--rust)}
-.sb-pill.live{background:var(--sage);color:var(--bg);border-color:var(--sage)}
-.sb-pill.idle{background:var(--bg2);color:var(--ink-faint)}
+  color:var(--text-caption);background:var(--surface-card);font-weight:600;letter-spacing:.02em}
+.sb-pill.on{background:var(--rust);color:#fff;border-color:var(--rust)}
+.sb-pill.live{background:var(--rust);color:#fff;border-color:var(--rust)}
+.sb-pill.idle{background:var(--surface-card);color:var(--ink-faint)}
 
-/* ── COMMAND PALETTE ── */
-.cmdpal{position:absolute;bottom:100%;left:0;right:0;background:var(--bg1);
-  border:1.5px solid var(--line);border-bottom:none;border-radius:14px 14px 0 0;z-index:100;display:none;
-  max-height:350px;overflow-y:auto}
+/* ── COMMAND PALETTE — Surface card + hard shadow per Fabrica spacing.css ── */
+.cmdpal{position:absolute;bottom:100%;left:24px;right:24px;
+  background:var(--surface-card);border:1px solid var(--line-strong);
+  border-radius:12px;z-index:100;display:none;
+  max-height:320px;overflow-y:auto;margin-bottom:6px;
+  box-shadow:0 4px 0 0 var(--ink-faint)}
 .cmdpal.vis{display:block}
 /* 分類標題 */
 .cpcat{
@@ -687,8 +720,8 @@ body{background:var(--bg);color:var(--ink);font-family:var(--mono);font-size:13p
 
 /* ── INPUT ── */
 .input-section{flex-shrink:0;position:relative}
-.input-border{margin:0 24px 0 24px;padding:11px 16px;border-radius:14px;
-  border:2px solid var(--line);background:var(--bg1);
+.input-border{margin:0 24px;padding:11px 16px;border-radius:var(--r-base,12px);
+  border:2px solid var(--line-strong);background:var(--surface-card);
   display:flex;align-items:flex-start;gap:10px;
   transition:border-color .25s var(--bounce),background .25s}
 .input-border.agent{border-color:var(--rust);background:rgba(255,107,61,.06)}
@@ -705,7 +738,7 @@ body{background:var(--bg);color:var(--ink);font-family:var(--mono);font-size:13p
 
 /* ── HINTS ── */
 .hints{flex-shrink:0;padding:10px 24px 14px;display:flex;gap:8px;flex-wrap:wrap}
-.hint-chip{font-size:10px;color:var(--ink-mute);background:var(--bg1);border:1px solid var(--line-soft);
+.hint-chip{font-size:10px;color:var(--text-caption);background:var(--surface-card);border:1px solid var(--line);
   border-radius:999px;padding:3px 10px}
 .hint-chip b{color:var(--rust);font-weight:700}
 
@@ -733,7 +766,7 @@ body{background:var(--bg);color:var(--ink);font-family:var(--mono);font-size:13p
 .fc-btn:hover{background:var(--bg2);border-color:var(--rust);color:var(--rust)}
 
 /* ── MEMORY PANEL: 對話泡泡風格,呼應 comic speech-bubble 但保持機能性 ── */
-.mem-panel{position:fixed;inset:0;z-index:200;background:rgba(10,9,8,.85);display:none;
+.mem-panel{position:fixed;inset:0;z-index:200;background:rgba(24,20,15,.6);display:none;
   align-items:center;justify-content:center}
 .mem-panel.vis{display:flex}
 .mem-box{background:var(--bg1);border:2px solid var(--line);border-radius:18px;
@@ -846,7 +879,7 @@ function addMsg(type,tag,content){
     var parts=s.split('→');
     if(parts.length>=2){
       s='<span class="tool-name">'+parts[0].trim()+'</span>'
-        +' <span style="color:var(--ink-faint)">→</span> '
+        +' <span class="tool-arrow">→</span> '
         +'<span class="tool-input">'+parts.slice(1).join('→').trim()+'</span>';
     }
   }
