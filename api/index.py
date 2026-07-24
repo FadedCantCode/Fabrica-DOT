@@ -603,14 +603,28 @@ body{background:var(--bg);color:var(--ink);font-family:var(--mono);font-size:13p
 .msg-sys .mc{color:var(--ink-mute);font-size:11px}
 .msg-err .mtag{background:var(--rose);color:var(--bg)}
 .msg-err .mc{color:var(--rose)}
-.msg-thought .mtag{background:var(--gold);color:var(--bg)}
-.msg-thought .mc{color:var(--gold);font-size:12px}
-.msg-action .mtag{background:var(--rust);color:var(--bg)}
-.msg-action .mc{color:var(--rust);font-size:12px}
-.msg-obs .mtag{background:var(--sage);color:var(--bg)}
-.msg-obs .mc{color:var(--sage);font-size:12px}
+
+/* ── AGENT STEPS: 三層視覺層次 ── */
+/* THINK: 輕盈的「思考泡泡」,不搶奪注意力 */
+.msg-thought .mtag{background:transparent;color:var(--gold);border:1px solid rgba(255,201,60,.35);font-size:8px;letter-spacing:.06em}
+.msg-thought .mc{color:var(--ink-mute);font-size:11.5px;font-style:italic;opacity:.85}
+/* RUN: 行動最醒目,橘色標籤 + 白色文字 */
+.msg-action .mtag{background:var(--rust);color:var(--bg);font-size:9px;letter-spacing:.04em}
+.msg-action .mc{color:var(--ink);font-size:12.5px;font-weight:500}
+.msg-action .mc .tool-name{color:var(--rust);font-weight:700}
+.msg-action .mc .tool-input{color:var(--ink-soft)}
+/* OBS: 觀測結果左邊框 + 翠綠標籤 */
+.msg-obs{position:relative}
+.msg-obs::before{content:'';position:absolute;left:52px;top:4px;bottom:4px;width:2px;
+  background:rgba(94,226,145,.25);border-radius:2px}
+.msg-obs .mtag{background:rgba(94,226,145,.15);color:var(--sage);border:1px solid rgba(94,226,145,.3);font-size:8px}
+.msg-obs .mc{color:var(--ink-soft);font-size:12px;padding-left:6px}
+/* FINAL: 最終答案最重 */
 .msg-final .mtag{background:var(--rust);color:var(--bg)}
-.msg-final .mc{color:var(--ink);font-size:13px}
+.msg-final .mc{color:var(--ink);font-size:13px;line-height:1.7}
+/* 步驟間距:相鄰的 THINK+RUN+OBS 視為同一步 */
+.msg-thought+.msg-action,.msg-action+.msg-obs{margin-top:-2px}
+.msg-obs+.msg-thought,.msg-obs+.msg-final,.msg-obs+.msg-sys{margin-top:4px}
 
 /* ── STATUS BAR: pill 徽章取代純文字 ── */
 .statusbar{flex-shrink:0;padding:8px 24px;display:flex;gap:7px;align-items:center;flex-wrap:wrap;
@@ -624,13 +638,23 @@ body{background:var(--bg);color:var(--ink);font-family:var(--mono);font-size:13p
 /* ── COMMAND PALETTE ── */
 .cmdpal{position:absolute;bottom:100%;left:0;right:0;background:var(--bg1);
   border:1.5px solid var(--line);border-bottom:none;border-radius:14px 14px 0 0;z-index:100;display:none;
-  max-height:350px;overflow-y:auto;overflow:hidden}
+  max-height:350px;overflow-y:auto}
 .cmdpal.vis{display:block}
-.cpi{display:flex;gap:14px;align-items:center;padding:8px 14px;cursor:pointer;transition:background .12s}
+/* 分類標題 */
+.cpcat{
+  padding:5px 14px 3px;font-size:9px;font-weight:700;letter-spacing:.1em;text-transform:uppercase;
+  color:var(--ink-faint);border-bottom:1px solid var(--line-soft);margin-top:2px;
+  position:sticky;top:0;background:var(--bg1);
+}
+.cpi{display:flex;gap:10px;align-items:center;padding:6px 14px;cursor:pointer;transition:background .1s}
 .cpi:hover,.cpi.sel{background:var(--bg2)}
-.cpk{flex-shrink:0;font-size:10px;font-weight:700;color:var(--bg);background:var(--rust);
-  padding:2px 9px;border-radius:999px;letter-spacing:.02em}
-.cpd{color:var(--ink-mute);font-size:12px}
+.cpk{
+  flex-shrink:0;font-size:10px;font-weight:700;color:var(--bg);background:var(--rust);
+  padding:2px 9px;border-radius:999px;letter-spacing:.02em;min-width:72px;text-align:center;
+}
+.cpk.cpk-dim{background:var(--bg2);color:var(--ink-mute);border:1px solid var(--line)}
+.cpd{color:var(--ink-mute);font-size:11.5px;flex:1;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+
 
 /* ── INPUT ── */
 .input-section{flex-shrink:0;position:relative}
@@ -754,27 +778,48 @@ var chatHistory=[],agentMemory=[],inputHist=[],histIdx=-1,cmdSelIdx=-1;
 try{agentMemory=JSON.parse(sessionStorage.getItem('dot_memory')||'[]');}catch(e){}
 updateMemCount();
 
-var CMDS=[
-  {k:'/agent',  d:'切換到 Agent 自主模式'},
-  {k:'/chat',   d:'切換到對話模式'},
-  {k:'/evolve', d:'/evolve [N]  跑 N 代 NEAT 演化'},
-  {k:'/status', d:'顯示 NEAT 演化狀態'},
-  {k:'/improve',d:'DOT 分析並產生改進提案(不會直接 commit)'},
-  {k:'/pending',d:'顯示目前待審查的提案'},
-  {k:'/approve',d:'核准待審查的提案,真的 commit 到 GitHub'},
-  {k:'/reject', d:'拒絕待審查的提案,不會 commit'},
-  {k:'/stats',  d:'顯示審查統計(核准率/拒絕原因)'},
-  {k:'/cleartask',d:'清除 Redis 裡的任務計畫(舊 plan 卡住時用)'},
-  {k:'/memory', d:'顯示/編輯 agent 記憶'},
-  {k:'/clear',  d:'清空終端'},
-  {k:'/help',   d:'顯示所有指令'},
+var CMD_GROUPS=[
+  {label:'模式',cmds:[
+    {k:'/agent',  d:'切換到 Agent 自主模式'},
+    {k:'/chat',   d:'切換到對話模式'},
+  ]},
+  {label:'NEAT 演化',cmds:[
+    {k:'/evolve', d:'/evolve [N]  跑 N 代演化'},
+    {k:'/status', d:'顯示目前演化狀態'},
+  ]},
+  {label:'自我改進',cmds:[
+    {k:'/improve',d:'產生改進提案（不直接 commit）'},
+    {k:'/pending',d:'查看待審查提案'},
+    {k:'/approve',d:'/approve [備註]  核准並 commit'},
+    {k:'/reject', d:'/reject [原因]  拒絕提案'},
+    {k:'/stats',  d:'審查統計（核准率 / 拒絕原因）'},
+  ]},
+  {label:'任務',cmds:[
+    {k:'/cleartask',d:'清除 Redis 任務計畫（舊 plan 卡住時用）'},
+  ]},
+  {label:'系統',cmds:[
+    {k:'/memory', d:'顯示 / 編輯 agent 記憶'},
+    {k:'/clear',  d:'清空終端'},
+    {k:'/help',   d:'列出所有指令'},
+  ]},
 ];
+// 扁平化給鍵盤導航用
+var CMDS=CMD_GROUPS.reduce(function(acc,g){return acc.concat(g.cmds);},[]);
 
 function ts(){return new Date().toTimeString().slice(0,5)}
 function addMsg(type,tag,content){
   var $t=document.getElementById('term');
   var d=document.createElement('div');d.className='msg msg-'+type;
   var s=(content||'').replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;').replace(/\n/g,'<br>');
+  // RUN 訊息：把「tool → input」拆成兩種顏色
+  if(type==='action'){
+    var parts=s.split('→');
+    if(parts.length>=2){
+      s='<span class="tool-name">'+parts[0].trim()+'</span>'
+        +' <span style="color:var(--ink-faint)">→</span> '
+        +'<span class="tool-input">'+parts.slice(1).join('→').trim()+'</span>';
+    }
+  }
   d.innerHTML='<span class="ts">'+ts()+'</span><span class="mtag">'+tag+'</span><span class="mc">'+s+'</span>';
   $t.appendChild(d);$t.scrollTop=$t.scrollHeight;
   return d.querySelector('.mc');
@@ -804,18 +849,30 @@ function toggleMode(m){
 
 function showCmdPal(filter){
   var pal=document.getElementById('cmdpal');
-  var f=CMDS.filter(function(c){return !filter||c.k.startsWith(filter)});
-  if(!f.length){pal.classList.remove('vis');return}
+  var allItems=[];
   pal.innerHTML='';cmdSelIdx=-1;
-  f.forEach(function(c){
-    var d=document.createElement('div');d.className='cpi';
-    d.innerHTML='<span class="cpk">'+c.k+'</span><span class="cpd">'+c.d+'</span>';
-    d.onclick=function(){runCmd(c.k,'');hideCmdPal()};
-    pal.appendChild(d);
+
+  CMD_GROUPS.forEach(function(group){
+    var matched=group.cmds.filter(function(c){return !filter||c.k.startsWith(filter)});
+    if(!matched.length)return;
+    // 分類標題
+    var cat=document.createElement('div');cat.className='cpcat';cat.textContent=group.label;
+    pal.appendChild(cat);
+    matched.forEach(function(c){
+      var d=document.createElement('div');d.className='cpi';
+      var isDim=c.k==='/clear'||c.k==='/help';
+      d.innerHTML='<span class="cpk'+(isDim?' cpk-dim':'')+'">'+c.k+'</span><span class="cpd">'+c.d+'</span>';
+      d.onclick=function(){runCmd(c.k,'');hideCmdPal()};
+      pal.appendChild(d);
+      allItems.push({el:d,cmd:c});
+    });
   });
+
+  if(!allItems.length){pal.classList.remove('vis');return}
   pal.classList.add('vis');
 }
 function hideCmdPal(){document.getElementById('cmdpal').classList.remove('vis');cmdSelIdx=-1}
+
 
 function runCmd(key,args){
   if(key==='/agent')toggleMode('agent');
