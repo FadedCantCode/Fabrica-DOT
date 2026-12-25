@@ -151,25 +151,37 @@ garbled goal.
 
 ## Tests
 
-The NEAT engine is pure Python (stdlib only), so it can be tested without Redis, without
-the Worker, and without any API keys:
+Both the Python engine and the Worker's agent-loop parsing are pure logic, so they can be
+tested with no Redis, no live Worker, and no API keys.
+
+**Python (NEAT engine + self-improve guards):**
 
 ```bash
 pip install -r requirements-dev.txt
 pytest
 ```
 
-What's covered (`tests/`):
-
-- **`test_neat_engine.py`** — encoding, genome clone isolation, deterministic forward pass,
-  MSE loss, mutation structural rules (add cap / prune floor), crossover size bounds,
+- **`tests/test_neat_engine.py`** — encoding, genome clone isolation, deterministic forward
+  pass, MSE loss, mutation structural rules (add cap / prune floor), crossover size bounds,
   `numerical_refine` never worsening loss, evolution actually improving best fitness,
   state serialization round-trip, and `run_batch` returning a usable body offline.
-- **`test_self_improve_integrity.py`** — regression tests for the self-improve safety
+- **`tests/test_self_improve_integrity.py`** — regression tests for the self-improve safety
   guard `check_task_integrity`, locking in the real incident where a renamed `TASKS` key
   passed `ast.parse()` but left `TASK_ORDER` inconsistent and 500'd `/api/status`.
 
-CI runs `pytest` on every push and pull request (`.github/workflows/tests.yml`).
+**Worker (agent ReAct parser):**
+
+```bash
+node --test
+```
+
+- **`test/worker.test.js`** — `parseAgentResponse` (THOUGHT/ACTION/INPUT extraction, action
+  lowercasing, stripping trailing `(Note: ...)` tails, balancing/trimming JSON and array
+  inputs without corrupting nested braces, and tolerating non-string input), plus
+  `friendlyError` and the model/binding config helpers. These lock in the exact failure
+  modes seen in practice when a model drifts from the strict tool-call format.
+
+CI runs both suites on every push and pull request (`.github/workflows/tests.yml`).
 
 ## Honest current limitations
 

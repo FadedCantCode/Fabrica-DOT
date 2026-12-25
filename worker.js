@@ -123,6 +123,38 @@ function friendlyError(e) {
   return '⚠️ 所有 provider 都失敗了：' + msg.slice(0, 250);
 }
 
+// ── Agent ReAct response parser (pure — extracted from handleAgent so it can be unit-tested) ──
+// 從模型回覆裡抽出 THOUGHT / ACTION / INPUT。這是整個 agent loop 最容易出錯的地方
+// (模型格式不穩、INPUT 後面亂加註解、JSON 後面拖尾巴),抽成純函式鎖住行為、方便測試。
+// 回傳 action 一律小寫;input 的尾巴雜訊會被清掉(但合法 JSON/陣列不會被破壞)。
+function parseAgentResponse(response) {
+  response = (response === null || response === undefined) ? '' : String(response);
+
+  var thoughtMatch = response.match(/THOUGHT:\s*([\s\S]*?)(?=ACTION:|FINAL_ANSWER:|$)/i);
+  var actionMatch  = response.match(/ACTION:\s*(\w+)/i);
+  var inputMatch   = response.match(/INPUT:\s*([\s\S]*?)(?=THOUGHT:|ACTION:|FINAL_ANSWER:|$)/i);
+
+  var thought = thoughtMatch ? thoughtMatch[1].trim() : '';
+  var action  = actionMatch  ? actionMatch[1].trim().toLowerCase() : '';
+  var input   = inputMatch   ? inputMatch[1].trim() : '';
+  // 防禦性清理:砍掉模型偶爾加在 INPUT 後面的註解尾巴,例如 "(Note: ...)"
+  // 但不能砍掉合法 JSON 內容(JSON 開頭是 { 或 [ 就跳過這個清理)
+  if (input && input[0] !== '{' && input[0] !== '[') {
+    input = input.replace(/\s*\([Nn]ote:[\s\S]*$/, '').trim();
+  } else if (input && (input[0] === '{' || input[0] === '[')) {
+    // JSON 輸入:只保留到對應的結尾括號,砍掉後面任何雜訊文字
+    var closeChar = input[0] === '{' ? '}' : ']';
+    var openChar  = input[0];
+    var depth = 0, endIdx = -1;
+    for (var ci = 0; ci < input.length; ci++) {
+      if (input[ci] === openChar) depth++;
+      else if (input[ci] === closeChar) { depth--; if (depth === 0) { endIdx = ci; break; } }
+    }
+    if (endIdx !== -1) input = input.slice(0, endIdx + 1);
+  }
+  return { thought: thought, action: action, input: input };
+}
+
 // ── Chat ─────────────────────────────────────────────────────
 async function handleChat(request, env) {
   if (!getKey(env) && !hasWorkersAI(env)) return json({ reply: '⚠️ 沒有設定任何 LLM provider。請設 GROQ_API_KEY 或綁定 Workers AI。' });
@@ -369,28 +401,10 @@ async function handleAgent(request, env) {
       break;
     }
 
-    var thoughtMatch = response.match(/THOUGHT:\s*([\s\S]*?)(?=ACTION:|FINAL_ANSWER:|$)/i);
-    var actionMatch  = response.match(/ACTION:\s*(\w+)/i);
-    var inputMatch   = response.match(/INPUT:\s*([\s\S]*?)(?=THOUGHT:|ACTION:|FINAL_ANSWER:|$)/i);
-
-    var thought = thoughtMatch ? thoughtMatch[1].trim() : '';
-    var action  = actionMatch  ? actionMatch[1].trim().toLowerCase() : '';
-    var input   = inputMatch   ? inputMatch[1].trim() : '';
-    // 防禦性清理:砍掉模型偶爾加在 INPUT 後面的註解尾巴,例如 "(Note: ...)"
-    // 但不能砍掉合法 JSON 內容(JSON 開頭是 { 或 [ 就跳過這個清理)
-    if (input && input[0] !== '{' && input[0] !== '[') {
-      input = input.replace(/\s*\([Nn]ote:[\s\S]*$/, '').trim();
-    } else if (input && (input[0] === '{' || input[0] === '[')) {
-      // JSON 輸入:只保留到對應的結尾括號,砍掉後面任何雜訊文字
-      var closeChar = input[0] === '{' ? '}' : ']';
-      var openChar  = input[0];
-      var depth = 0, endIdx = -1;
-      for (var ci = 0; ci < input.length; ci++) {
-        if (input[ci] === openChar) depth++;
-        else if (input[ci] === closeChar) { depth--; if (depth === 0) { endIdx = ci; break; } }
-      }
-      if (endIdx !== -1) input = input.slice(0, endIdx + 1);
-    }
+    var parsed = parseAgentResponse(response);
+    var thought = parsed.thought;
+    var action  = parsed.action;
+    var input   = parsed.input;
 
     steps.push({ type: 'step', thought: thought, action: action, input: input });
 
@@ -508,3 +522,9 @@ async function handleMeta(request, env) {
     return json({ error: String(e) }, 500);
   }
 }
+
+// ── Named exports for unit testing ──────────────────────────────────────────
+// The Cloudflare Worker runtime only uses the `export default { fetch }` above;
+// these additional named exports are inert at runtime and exist so the pure
+// helpers can be imported by test/worker.test.js. (Harmless to Cloudflare.)
+export { parseAgentResponse, friendlyError, getModel, getAgentModel, getWorkersAIModel, hasWorkersAI };
