@@ -14,6 +14,7 @@ import {
   getAgentModel,
   getWorkersAIModel,
   hasWorkersAI,
+  runTool,
 } from '../worker.js';
 
 // ── parseAgentResponse: happy path ──────────────────────────────────────────
@@ -114,4 +115,37 @@ test('hasWorkersAI reflects the presence of the AI binding', () => {
   assert.equal(hasWorkersAI({ AI: {} }), true);
   assert.equal(hasWorkersAI({}), false);
   assert.equal(hasWorkersAI(null), false);
+});
+
+// ── runTool: run_neat authorization against /api/evolve ─────────────────────
+
+test('run_neat sends a Bearer header when CRON_SECRET is set on the Worker', async () => {
+  let captured;
+  const orig = globalThis.fetch;
+  globalThis.fetch = async (url, opts) => {
+    captured = { url, opts };
+    return { json: async () => ({ total_generations: 10, best_fitness: 0.5, n_neurons: 3, mse_current_task: 0.1 }) };
+  };
+  try {
+    const out = await runTool('run_neat', '10', [], { DOT_VERCEL_URL: 'https://x.vercel.app', CRON_SECRET: 'sek' });
+    assert.match(out, /total_gen=10/);
+    assert.equal(captured.opts.headers.Authorization, 'Bearer sek');
+  } finally {
+    globalThis.fetch = orig;
+  }
+});
+
+test('run_neat omits the Authorization header when CRON_SECRET is absent', async () => {
+  let captured;
+  const orig = globalThis.fetch;
+  globalThis.fetch = async (url, opts) => {
+    captured = { url, opts };
+    return { json: async () => ({ total_generations: 5, best_fitness: 0.4, n_neurons: 2, mse_current_task: 0.2 }) };
+  };
+  try {
+    await runTool('run_neat', '5', [], { DOT_VERCEL_URL: 'https://x.vercel.app' });
+    assert.ok(!captured.opts.headers.Authorization);
+  } finally {
+    globalThis.fetch = orig;
+  }
 });
