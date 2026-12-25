@@ -47,8 +47,9 @@ async function handleRequest(request, env) {
   if (request.method === 'OPTIONS') return new Response(null, { headers: CORS });
   var url = new URL(request.url);
 
-  if (url.pathname === '/meta'  && request.method === 'POST') return handleMeta(request, env);
-  if (url.pathname === '/agent' && request.method === 'POST') return handleAgent(request, env);
+  if (url.pathname === '/meta'     && request.method === 'POST') return handleMeta(request, env);
+  if (url.pathname === '/agent'    && request.method === 'POST') return handleAgent(request, env);
+  if (url.pathname === '/evaluate' && request.method === 'POST') return handleEvaluate(request, env);
   if (request.method === 'GET')  return json({
     ok: true,
     groq_key: !!getKey(env),
@@ -56,7 +57,7 @@ async function handleRequest(request, env) {
     chat_model: getModel(env),
     agent_model: getAgentModel(env),
     workers_ai_model: getWorkersAIModel(env),
-    version: '3.1-es-modules',
+    version: '3.2-task-critic',
   });
   if (request.method === 'POST') return handleChat(request, env);
   return new Response('not found', { status: 404, headers: CORS });
@@ -155,6 +156,54 @@ function parseAgentResponse(response) {
   return { thought: thought, action: action, input: input };
 }
 
+// ── Task planning + Critic evaluation (pure helpers, exported for tests) ──────
+var PLANNER_SYSTEM = 'You break a goal into an ordered list of concrete subtasks for an agent to execute and self-check. ' +
+  'Return ONLY a JSON array, no markdown, no text outside it. 2 to 5 subtasks. Each item:\n' +
+  '{"id":"1","acceptance_criteria":"a specific, checkable condition the subtask result must meet"}\n' +
+  'ids are "1","2",... in execution order. Acceptance criteria must be concrete enough that a strict judge can tell pass from fail (e.g. "returns a numeric stock price", not "look into the price").';
+
+var CRITIC_SYSTEM = 'You are a strict Critic. Decide whether a RESULT satisfies the ACCEPTANCE CRITERIA. ' +
+  'Be skeptical: a vague result, a plan instead of an actual answer, or one that only partially meets the criteria must FAIL. ' +
+  'Return ONLY a JSON object, no markdown, no text outside it:\n' +
+  '{"passed": true, "score": 0.0, "reason": "one or two sentences citing what specifically did or did not meet the criteria"}';
+
+// Parse the planner LLM output into normalized subtasks. Never throws.
+function parsePlan(text) {
+  text = (text === null || text === undefined) ? '' : String(text);
+  var match = text.match(/\[[\s\S]*\]/);
+  if (!match) return [];
+  var arr;
+  try { arr = JSON.parse(match[0]); } catch (e) { return []; }
+  if (!Array.isArray(arr)) return [];
+  var out = [];
+  for (var i = 0; i < arr.length; i++) {
+    var it = arr[i] || {};
+    var criteria = it.acceptance_criteria || it.criteria || it.description || it.task || '';
+    if (!criteria) continue;
+    out.push({
+      id: String(it.id || (out.length + 1)),
+      acceptance_criteria: String(criteria),
+      status: 'pending',
+      max_retries: 3,
+    });
+  }
+  return out;
+}
+
+// Parse the Critic LLM output into a {passed, score, reason} verdict. Never throws.
+function parseCriticVerdict(text) {
+  text = (text === null || text === undefined) ? '' : String(text);
+  var match = text.match(/\{[\s\S]*\}/);
+  if (!match) return { passed: false, score: 0, reason: 'Critic returned no JSON verdict: ' + text.slice(0, 160) };
+  var v;
+  try { v = JSON.parse(match[0]); }
+  catch (e) { return { passed: false, score: 0, reason: 'Critic verdict was not valid JSON: ' + match[0].slice(0, 160) }; }
+  var score = Number(v.score);
+  if (!isFinite(score)) score = v.passed ? 1 : 0;
+  score = Math.max(0, Math.min(1, score));
+  return { passed: !!v.passed, score: score, reason: String(v.reason || '') };
+}
+
 // ── Chat ─────────────────────────────────────────────────────
 async function handleChat(request, env) {
   if (!getKey(env) && !hasWorkersAI(env)) return json({ reply: '⚠️ 沒有設定任何 LLM provider。請設 GROQ_API_KEY 或綁定 Workers AI。' });
@@ -219,6 +268,11 @@ Available tools:
 - run_neat     → run N *additional* NEAT generations on top of whatever has already run (INPUT: a number, e.g. 150 means run 150 new generations, NOT reach generation 150)
 - write_code   → propose ONE specific change to the NEAT evolution TASKS (the math functions being evolved) and commit it. This does NOT write general-purpose code, algorithms, scripts, or programs — it can ONLY modify the NEAT TASKS dictionary. Never use this tool for "write me an algorithm / sorting function / program" type requests; it will fail because that's not what it does. (INPUT: description of what TASKS change to make)
 - remember     → save an important fact for future conversations (INPUT: the fact, short and specific)
+- plan_task       → break a complex multi-step goal into subtasks with acceptance criteria and store the plan (INPUT: the goal, in plain text). Use this FIRST for a goal that needs several checked steps.
+- submit_result   → record your result for one subtask of the current plan (INPUT: JSON {"subtask_id":"1","result":"..."})
+- evaluate_result → ask the Critic whether a submitted subtask result meets its acceptance criteria (INPUT: JSON {"subtask_id":"1"}). PASSED advances; FAILED means redo that subtask and submit again.
+
+For a multi-step goal the intended loop is: plan_task once, then for each subtask: do the work → submit_result → evaluate_result, redoing a subtask until it passes or runs out of retries.
 
 CRITICAL RULES:
 - Every single response you give MUST contain either (a) a THOUGHT + ACTION + INPUT block, or (b) a FINAL_ANSWER. There is no third option — never respond with only a THOUGHT, only a sentence, or a statement like "I need to wait for tool results." You cannot "wait" — calling ACTION immediately gives you the result in the same turn. If you need a tool, call it NOW in this response.
@@ -345,6 +399,58 @@ async function runTool(name, input, memoryRef, env) {
       var d = await r.json();
       return d.ok ? ('Code updated: ' + d.expected_effect + ' | commit: ' + d.commit_url) : ('self-improve: ' + (d.error || JSON.stringify(d)));
     } catch(e) { return 'write_code error: ' + e; }
+  }
+
+  if (name === 'plan_task') {
+    if (!VERCEL_URL) return 'plan_task unavailable (set DOT_VERCEL_URL in Worker)';
+    try {
+      var planRes = await callLLM([
+        { role: 'system', content: PLANNER_SYSTEM },
+        { role: 'user',   content: 'Goal: ' + String(input) }
+      ], 600, 0.2, null, env);
+      var subtasks = parsePlan(planRes.text);
+      if (!subtasks.length) return 'plan_task error: could not derive subtasks from the goal — restate it more concretely.';
+      var schema = { goal: String(input), subtasks: subtasks };
+      var pr = await fetch(VERCEL_URL + '/api/task', {
+        method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(schema)
+      });
+      var pd = await pr.json();
+      if (pd.error) return 'plan_task error: ' + pd.error;
+      return 'Plan created with ' + subtasks.length + ' subtasks:\n' +
+        subtasks.map(function(s) { return '  [' + s.id + '] ' + s.acceptance_criteria; }).join('\n') +
+        '\nNow, for each subtask: do the work, then submit_result, then evaluate_result.';
+    } catch(e) { return 'plan_task error: ' + e; }
+  }
+
+  if (name === 'submit_result') {
+    if (!VERCEL_URL) return 'submit_result unavailable (set DOT_VERCEL_URL in Worker)';
+    try {
+      var si = (typeof input === 'string') ? JSON.parse((input.match(/\{[\s\S]*\}/) || ['{}'])[0]) : input;
+      if (!si.subtask_id || !si.result) return 'submit_result error: INPUT must be JSON with "subtask_id" and "result".';
+      var r = await fetch(VERCEL_URL + '/api/task/result', {
+        method: 'POST', headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ subtask_id: si.subtask_id, result: si.result })
+      });
+      var d = await r.json();
+      return d.ok ? ('Result stored for subtask ' + si.subtask_id + '. Now call evaluate_result to check it.')
+                  : ('submit_result error: ' + (d.error || JSON.stringify(d)));
+    } catch(e) { return 'submit_result error: ' + e; }
+  }
+
+  if (name === 'evaluate_result') {
+    if (!VERCEL_URL) return 'evaluate_result unavailable (set DOT_VERCEL_URL in Worker)';
+    try {
+      var ei = (typeof input === 'string') ? JSON.parse((input.match(/\{[\s\S]*\}/) || ['{}'])[0]) : input;
+      if (!ei.subtask_id) return 'evaluate_result error: INPUT must be JSON with "subtask_id".';
+      var r = await fetch(VERCEL_URL + '/api/task/evaluate', {
+        method: 'POST', headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ subtask_id: ei.subtask_id })
+      });
+      var d = await r.json();
+      if (d.error) return 'evaluate_result error: ' + d.error;
+      return (d.passed ? '✓ PASSED' : '✗ FAILED') + ' (score: ' + d.score + ') — ' + d.reason +
+             (d.passed ? '' : ' | retries remaining: ' + d.retries_remaining);
+    } catch(e) { return 'evaluate_result error: ' + e; }
   }
 
   if (name === 'think') {
@@ -530,8 +636,35 @@ async function handleMeta(request, env) {
   }
 }
 
+// ── Critic evaluation endpoint (/evaluate) ──────────────────────────────────
+// index.py's /api/task/evaluate POSTs {subtask_id, acceptance_criteria, result} here and
+// expects {passed, score, reason}. Before this existed, the POST fell through to handleChat
+// and came back as a plain chat reply, so Critic evaluation never actually worked.
+async function handleEvaluate(request, env) {
+  if (!getKey(env) && !hasWorkersAI(env)) return json({ error: '沒有設定任何 LLM provider' }, 400);
+  var body;
+  try { body = await request.json(); } catch(e) { return json({ error: 'invalid JSON' }, 400); }
+  var criteria = body.acceptance_criteria || '';
+  var result   = body.result || '';
+  if (!result) return json({ passed: false, score: 0, reason: 'no result provided to evaluate' });
+  var userMsg = 'ACCEPTANCE CRITERIA:\n' + criteria + '\n\nRESULT TO JUDGE:\n' + result;
+  try {
+    var r = await callLLM([
+      { role: 'system', content: CRITIC_SYSTEM },
+      { role: 'user',   content: userMsg }
+    ], 300, 0.1, null, env);
+    var verdict = parseCriticVerdict(r.text);
+    verdict.provider = r.provider;
+    return json(verdict);
+  } catch(e) {
+    // 回 200 + error(非 500):呼叫端是 Vercel 的 call_worker_evaluate,它讀 JSON;
+    // 非 200 會被 CDN 換成純文字頁、害它 r.json() 失敗。
+    return json({ error: String(e) });
+  }
+}
+
 // ── Named exports for unit testing ──────────────────────────────────────────
 // The Cloudflare Worker runtime only uses the `export default { fetch }` above;
 // these additional named exports are inert at runtime and exist so the pure
 // helpers can be imported by test/worker.test.js. (Harmless to Cloudflare.)
-export { parseAgentResponse, friendlyError, getModel, getAgentModel, getWorkersAIModel, hasWorkersAI, runTool };
+export { parseAgentResponse, friendlyError, getModel, getAgentModel, getWorkersAIModel, hasWorkersAI, runTool, parsePlan, parseCriticVerdict };
