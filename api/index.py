@@ -1531,6 +1531,30 @@ def extract_tasks_code(content: str) -> str:
     return ""
 
 
+def check_task_integrity(content: str):
+    """參照完整性檢查: TASKS 的 key 集合要跟 TASK_ORDER 對得上。
+
+    回傳 None 代表一致(或無法判定,盡力而為),回傳字串代表偵測到不一致的警告。
+    這是補今天真實撞過的 production bug: "d" 被悄悄改成 "e",語法完全合法、
+    ast.parse 也會通過,但執行到那個 task 時直接 KeyError、整個 /api/status 500。
+    抽成獨立純函式讓 endpoint 與單元測試共用同一份邏輯。
+    """
+    try:
+        tasks_block = extract_tasks_code(content)
+        task_keys = set(re.findall(r'"(\w+)":\s*\[', tasks_block))
+        order_match = re.search(r'TASK_ORDER\s*=\s*\[(.*?)\]', content)
+        order_keys = set(re.findall(r'"(\w+)"', order_match.group(1))) if order_match else set()
+        if order_keys and task_keys and order_keys != task_keys:
+            return (
+                f"⚠️ 參照不一致: 新的 TASKS key 是 {sorted(task_keys)}，"
+                f"但 TASK_ORDER 還是 {sorted(order_keys)}。這會在執行到對不上的那個任務時直接 "
+                f"KeyError、整個 /api/status 500 — 今天才真的撞過一次。"
+            )
+    except Exception:
+        return None  # 這個檢查本身失敗不該擋住正常流程,只是少一道防線
+    return None
+
+
 def call_worker_meta(state: dict, tasks_code: str, history_str: str, hint: str = "") -> dict:
     if not CHAT_WORKER_URL:
         return {"error": "CHAT_WORKER_URL not set"}
@@ -1635,19 +1659,7 @@ async def self_improve_endpoint(request: Request):
     # 4.5 參照完整性檢查: TASKS 的 key 集合要跟 TASK_ORDER 對得上
     # (這個檢查是補今天真實撞過的 production bug: "d" 被悄悄改成 "e",
     #  語法完全合法、ast.parse 也會通過,但執行到那個 task 時直接 KeyError、整個 /api/status 500)
-    integrity_warning = None
-    try:
-        new_tasks_block = extract_tasks_code(new_content)
-        new_keys = set(re.findall(r'"(\w+)":\s*\[', new_tasks_block))
-        order_match = re.search(r'TASK_ORDER\s*=\s*\[(.*?)\]', new_content)
-        order_keys = set(re.findall(r'"(\w+)"', order_match.group(1))) if order_match else set()
-        if order_keys and new_keys and order_keys != new_keys:
-            integrity_warning = (
-                f"⚠️ 參照不一致: 新的 TASKS key 是 {sorted(new_keys)}，"
-                f"但 TASK_ORDER 還是 {sorted(order_keys)}。這會在執行到對不上的那個任務時直接 KeyError、整個 /api/status 500 — 今天才真的撞過一次。"
-            )
-    except Exception:
-        pass  # 這個檢查本身失敗不該擋住正常流程,只是少一道防線
+    integrity_warning = check_task_integrity(new_content)
 
     staleness_warning = check_staleness(hint, change.get("analysis", ""), state["generation"])
 
