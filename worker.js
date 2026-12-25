@@ -308,6 +308,7 @@ async function runTool(name, input, memoryRef, env) {
       var gens = parseInt(input) || 100;
       var r = await fetch(VERCEL_URL + '/api/evolve?generations=' + gens);
       var d = await r.json();
+      if (d.error || d.status === 'error') return 'run_neat error: ' + (d.error || 'unknown error from /api/evolve');
       return 'NEAT result after running ' + gens + ' NEW generations: total_gen=' + d.total_generations +
              ' fitness=' + d.best_fitness + ' neurons=' + d.n_neurons + ' mse=' + d.mse_current_task +
              '. Use neat_status to compare against historical trend.';
@@ -320,6 +321,7 @@ async function runTool(name, input, memoryRef, env) {
       var r = await fetch(VERCEL_URL + '/api/status');
       var d = await r.json();
       if (d.status === 'no_data') return 'No NEAT data yet — nothing has evolved.';
+      if (d.error || d.status === 'error') return 'neat_status error: ' + (d.error || 'unknown error from /api/status');
       var hist = (d.history || []).slice(-10).map(function(h) {
         return 'gen' + h.gen + '/' + h.task + ': fit=' + h.fitness + ' n=' + h.n_neurons;
       }).join(', ');

@@ -957,12 +957,14 @@ function runCmd(key,args){
 async function cmdEvolve(n){
   sys('Running '+n+' NEAT generations…');
   try{var r=await fetch('/api/evolve?generations='+n);var d=await r.json();
+    if(d.error){err('evolve: '+d.error);return}
     sys('NEAT gen='+d.total_generations+' fit='+d.best_fitness+' neurons='+d.n_neurons);updateStatus(d);}
   catch(e){err('evolve: '+e)}
 }
 async function cmdStatus(){
   try{var r=await fetch('/api/status');var d=await r.json();
     if(d.status==='no_data'){sys('No NEAT data');return}
+    if(d.error){err('status: '+d.error);return}
     sys('NEAT: gen='+d.total_generations+' fit='+d.best_fitness+' n='+d.n_neurons+' mse='+d.mse_current_task);updateStatus(d);}
   catch(e){err('status: '+e)}
 }
@@ -1232,21 +1234,28 @@ async def status_endpoint():
     state = load_state()
     if state is None:
         return JSONResponse({"redis_connected": redis_connected, "status": "no_data"})
-    pop = pop_from_dict(state["population"])
-    task_key = TASK_ORDER[state["task_idx"] % len(TASK_ORDER)]
-    data = TASKS[task_key]
-    best = pop.best.genome
-    return JSONResponse({
-        "redis_connected": redis_connected,
-        "total_generations": state["generation"],
-        "current_task": task_key,
-        "best_fitness": round(pop.best.fitness or 0, 4),
-        "n_neurons": genome_size(best),
-        "mse_current_task": round(mse_loss(best, data), 4),
-        "avg_neurons": round(sum(genome_size(i.genome) for i in pop.individuals) / len(pop.individuals), 2),
-        "max_neurons": max(genome_size(i.genome) for i in pop.individuals),
-        "history": state.get("history", [])[-12:],
-    })
+    try:
+        pop = pop_from_dict(state["population"])
+        task_key = TASK_ORDER[state["task_idx"] % len(TASK_ORDER)]
+        data = TASKS[task_key]
+        best = pop.best.genome
+        return JSONResponse({
+            "redis_connected": redis_connected,
+            "total_generations": state["generation"],
+            "current_task": task_key,
+            "best_fitness": round(pop.best.fitness or 0, 4),
+            "n_neurons": genome_size(best),
+            "mse_current_task": round(mse_loss(best, data), 4),
+            "avg_neurons": round(sum(genome_size(i.genome) for i in pop.individuals) / len(pop.individuals), 2),
+            "max_neurons": max(genome_size(i.genome) for i in pop.individuals),
+            "history": state.get("history", [])[-12:],
+        })
+    except Exception as exc:
+        # 內部 API 一律回 200 + body 帶錯誤狀態。非 200 會被 Vercel CDN 攔截、
+        # 換成 HTML 錯誤頁,呼叫端(前端 cmdStatus、Worker 的 neat_status 工具)
+        # 的 r.json() 會直接炸掉——這是本專案踩過好幾小時的坑。例如 Redis 裡是
+        # 舊/半成品 schema 的 state(缺 population / task_idx)時,原本會 500。
+        return JSONResponse({"redis_connected": redis_connected, "status": "error", "error": str(exc)})
 
 
 @app.get("/api/evolve")
@@ -1259,7 +1268,9 @@ async def evolve_endpoint(request: Request, generations: int = Query(default=GEN
     try:
         return JSONResponse(run_batch(generations))
     except Exception as exc:
-        return JSONResponse({"error": str(exc)}, status_code=500)
+        # 回 200 + body 帶錯誤,而不是 500:非 200 會被 Vercel CDN 攔成 HTML,
+        # 讓呼叫端(前端 cmdEvolve、Worker 的 run_neat 工具)的 r.json() 炸掉。
+        return JSONResponse({"status": "error", "error": str(exc)})
 
 
 def get_worker_info() -> dict:
