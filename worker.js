@@ -57,7 +57,7 @@ async function handleRequest(request, env) {
     chat_model: getModel(env),
     agent_model: getAgentModel(env),
     workers_ai_model: getWorkersAIModel(env),
-    version: '3.1-es-modules',
+    version: '3.3-task-critic',
   });
   if (request.method === 'POST') return handleChat(request, env);
   return new Response('not found', { status: 404, headers: CORS });
@@ -122,6 +122,90 @@ function friendlyError(e) {
     return '⏳ Groq 免費版額度用完，Workers AI 備援也沒設定或失敗了，請等 60 秒再試。';
   }
   return '⚠️ 所有 provider 都失敗了：' + msg.slice(0, 250);
+}
+
+// ── Agent ReAct response parser (pure — extracted from handleAgent so it can be unit-tested) ──
+// 從模型回覆裡抽出 THOUGHT / ACTION / INPUT。這是整個 agent loop 最容易出錯的地方
+// (模型格式不穩、INPUT 後面亂加註解、JSON 後面拖尾巴),抽成純函式鎖住行為、方便測試。
+// 回傳 action 一律小寫;input 的尾巴雜訊會被清掉(但合法 JSON/陣列不會被破壞)。
+function parseAgentResponse(response) {
+  response = (response === null || response === undefined) ? '' : String(response);
+
+  var thoughtMatch = response.match(/THOUGHT:\s*([\s\S]*?)(?=ACTION:|FINAL_ANSWER:|$)/i);
+  var actionMatch  = response.match(/ACTION:\s*(\w+)/i);
+  var inputMatch   = response.match(/INPUT:\s*([\s\S]*?)(?=THOUGHT:|ACTION:|FINAL_ANSWER:|$)/i);
+
+  var thought = thoughtMatch ? thoughtMatch[1].trim() : '';
+  var action  = actionMatch  ? actionMatch[1].trim().toLowerCase() : '';
+  var input   = inputMatch   ? inputMatch[1].trim() : '';
+  // 防禦性清理:砍掉模型偶爾加在 INPUT 後面的註解尾巴,例如 "(Note: ...)"
+  // 但不能砍掉合法 JSON 內容(JSON 開頭是 { 或 [ 就跳過這個清理)
+  if (input && input[0] !== '{' && input[0] !== '[') {
+    input = input.replace(/\s*\([Nn]ote:[\s\S]*$/, '').trim();
+  } else if (input && (input[0] === '{' || input[0] === '[')) {
+    // JSON 輸入:只保留到對應的結尾括號,砍掉後面任何雜訊文字
+    var closeChar = input[0] === '{' ? '}' : ']';
+    var openChar  = input[0];
+    var depth = 0, endIdx = -1;
+    for (var ci = 0; ci < input.length; ci++) {
+      if (input[ci] === openChar) depth++;
+      else if (input[ci] === closeChar) { depth--; if (depth === 0) { endIdx = ci; break; } }
+    }
+    if (endIdx !== -1) input = input.slice(0, endIdx + 1);
+  }
+  return { thought: thought, action: action, input: input };
+}
+
+// ── Task planning + Critic evaluation (pure helpers, exported for tests) ──────
+// Parse the planner LLM output into normalized subtasks. Accepts the
+// {"goal","subtasks":[...]} object the planner is asked for, or a bare array,
+// with any text around it. Returns [] when nothing usable is found. Never throws.
+function parsePlan(text) {
+  text = (text === null || text === undefined) ? '' : String(text);
+  var arr = null;
+  [/\{[\s\S]*\}/, /\[[\s\S]*\]/].forEach(function(re) {
+    if (arr) return;
+    var match = text.match(re);
+    if (!match) return;
+    try {
+      var v = JSON.parse(match[0]);
+      if (Array.isArray(v)) arr = v;
+      else if (v && Array.isArray(v.subtasks)) arr = v.subtasks;
+    } catch (e) { /* try the next shape */ }
+  });
+  if (!arr) return [];
+  var out = [];
+  for (var i = 0; i < arr.length; i++) {
+    var it = arr[i] || {};
+    var criteria = it.acceptance_criteria || it.criteria || it.description || it.task || '';
+    if (!criteria) continue;
+    out.push({
+      id: String(it.id || (out.length + 1)),
+      description: String(it.description || it.task || criteria),
+      depends_on: Array.isArray(it.depends_on) ? it.depends_on : [],
+      acceptance_criteria: String(criteria),
+      max_retries: Number(it.max_retries) || 3,
+      status: 'pending',
+      retries: 0,
+      result: null,
+      failure_reasons: [],
+    });
+  }
+  return out;
+}
+
+// Parse the Critic LLM output into a {passed, score, reason} verdict. Never throws.
+function parseCriticVerdict(text) {
+  text = (text === null || text === undefined) ? '' : String(text);
+  var match = text.match(/\{[\s\S]*\}/);
+  if (!match) return { passed: false, score: 0, reason: 'Critic returned no JSON verdict: ' + text.slice(0, 160) };
+  var v;
+  try { v = JSON.parse(match[0]); }
+  catch (e) { return { passed: false, score: 0, reason: 'Critic verdict was not valid JSON: ' + match[0].slice(0, 160) }; }
+  var score = Number(v.score);
+  if (!isFinite(score)) score = v.passed ? 1 : 0;
+  score = Math.max(0, Math.min(1, score));
+  return { passed: !!v.passed, score: score, reason: String(v.reason || '') };
 }
 
 // ── Chat ─────────────────────────────────────────────────────
@@ -407,16 +491,9 @@ acceptance_criteria must be specific and verifiable — not "done well" but "con
         return 'plan_task error: LLM returned no usable text (provider=' + (planResult && planResult.provider || 'unknown') +
                '). Groq may be rate-limited — try again shortly or check /status.';
       }
-      var planText = rawPlan.replace(/```json|```/g, '').trim();
-      // strip any leading text before the first { (model sometimes prefixes with a sentence)
-      var braceIdx = planText.indexOf('{');
-      if (braceIdx > 0) planText = planText.slice(braceIdx);
-      var plan = JSON.parse(planText);
-      // add runtime fields
-      plan.subtasks = plan.subtasks.map(function(s) {
-        return Object.assign({status:'pending', retries:0, result:null, failure_reasons:[]}, s);
-      });
-      plan.created_at = Date.now();
+      var subtasks = parsePlan(rawPlan);
+      if (!subtasks.length) return 'plan_task error: could not derive subtasks from the goal — restate it more concretely.';
+      var plan = { goal: goal, subtasks: subtasks, created_at: Date.now() };
       var r = await fetch(VERCEL_URL + '/api/task', {
         method: 'POST',
         headers: {'Content-Type':'application/json'},
@@ -451,7 +528,8 @@ acceptance_criteria must be specific and verifiable — not "done well" but "con
   if (name === 'submit_result') {
     if (!VERCEL_URL) return 'submit_result unavailable (set DOT_VERCEL_URL)';
     try {
-      var inp = typeof input === 'string' ? JSON.parse(input.match(/\{[\s\S]*\}/)[0]) : input;
+      var inp = typeof input === 'string' ? JSON.parse((input.match(/\{[\s\S]*\}/) || ['{}'])[0]) : input;
+      if (!inp.subtask_id || !inp.result) return 'submit_result error: INPUT must be JSON with "subtask_id" and "result".';
       var r = await fetch(VERCEL_URL + '/api/task/result', {
         method: 'POST',
         headers: {'Content-Type':'application/json'},
@@ -487,8 +565,14 @@ acceptance_criteria must be specific and verifiable — not "done well" but "con
     if (!VERCEL_URL) return 'run_neat unavailable (set DOT_VERCEL_URL in Worker)';
     try {
       var gens = parseInt(input) || 100;
-      var r = await fetch(VERCEL_URL + '/api/evolve?generations=' + gens);
+      // 若 Vercel 端有設 CRON_SECRET,/api/evolve 會要求 Bearer 授權。這裡帶上
+      // Worker 自己的 env.CRON_SECRET(需在 Cloudflare 設成跟 Vercel 相同的值),
+      // 否則有設 secret 時 run_neat 會吃 401。沒設時維持原本的無 header 行為。
+      var neatHeaders = {};
+      if (env && env.CRON_SECRET) neatHeaders['Authorization'] = 'Bearer ' + env.CRON_SECRET;
+      var r = await fetch(VERCEL_URL + '/api/evolve?generations=' + gens, { headers: neatHeaders });
       var d = await r.json();
+      if (d.error || d.status === 'error') return 'run_neat error: ' + (d.error || 'unknown error from /api/evolve');
       return 'NEAT result after running ' + gens + ' NEW generations: total_gen=' + d.total_generations +
              ' fitness=' + d.best_fitness + ' neurons=' + d.n_neurons + ' mse=' + d.mse_current_task +
              '. Use neat_status to compare against historical trend.';
@@ -501,6 +585,7 @@ acceptance_criteria must be specific and verifiable — not "done well" but "con
       var r = await fetch(VERCEL_URL + '/api/status');
       var d = await r.json();
       if (d.status === 'no_data') return 'No NEAT data yet — nothing has evolved.';
+      if (d.error || d.status === 'error') return 'neat_status error: ' + (d.error || 'unknown error from /api/status');
       var hist = (d.history || []).slice(-10).map(function(h) {
         return 'gen' + h.gen + '/' + h.task + ': fit=' + h.fitness + ' n=' + h.n_neurons;
       }).join(', ');
@@ -593,28 +678,10 @@ async function handleAgent(request, env) {
       break;
     }
 
-    var thoughtMatch = response.match(/THOUGHT:\s*([\s\S]*?)(?=ACTION:|FINAL_ANSWER:|$)/i);
-    var actionMatch  = response.match(/ACTION:\s*(\w+)/i);
-    var inputMatch   = response.match(/INPUT:\s*([\s\S]*?)(?=THOUGHT:|ACTION:|FINAL_ANSWER:|$)/i);
-
-    var thought = thoughtMatch ? thoughtMatch[1].trim() : '';
-    var action  = actionMatch  ? actionMatch[1].trim().toLowerCase() : '';
-    var input   = inputMatch   ? inputMatch[1].trim() : '';
-    // 防禦性清理:砍掉模型偶爾加在 INPUT 後面的註解尾巴,例如 "(Note: ...)"
-    // 但不能砍掉合法 JSON 內容(JSON 開頭是 { 或 [ 就跳過這個清理)
-    if (input && input[0] !== '{' && input[0] !== '[') {
-      input = input.replace(/\s*\([Nn]ote:[\s\S]*$/, '').trim();
-    } else if (input && (input[0] === '{' || input[0] === '[')) {
-      // JSON 輸入:只保留到對應的結尾括號,砍掉後面任何雜訊文字
-      var closeChar = input[0] === '{' ? '}' : ']';
-      var openChar  = input[0];
-      var depth = 0, endIdx = -1;
-      for (var ci = 0; ci < input.length; ci++) {
-        if (input[ci] === openChar) depth++;
-        else if (input[ci] === closeChar) { depth--; if (depth === 0) { endIdx = ci; break; } }
-      }
-      if (endIdx !== -1) input = input.slice(0, endIdx + 1);
-    }
+    var parsed = parseAgentResponse(response);
+    var thought = parsed.thought;
+    var action  = parsed.action;
+    var input   = parsed.input;
 
     steps.push({ type: 'step', thought: thought, action: action, input: input });
 
@@ -753,15 +820,19 @@ Be strict: partial or vague results should score < 0.6 and pass = false.` },
       ? evalResult.text
       : null;
     if (!rawEval) {
-      return json({ error: 'Critic LLM returned no text (provider=' + (evalResult && evalResult.provider || 'unknown') + ', may be rate-limited)' }, 500);
+      return json({ error: 'Critic LLM returned no text (provider=' + (evalResult && evalResult.provider || 'unknown') + ', may be rate-limited)' });
     }
-    var evalText = rawEval.replace(/```json|```/g, '').trim();
-    var verdict;
-    try { verdict = JSON.parse(evalText); }
-    catch(e) { verdict = { passed: false, score: 0, reason: 'Critic parse error: ' + evalText.slice(0,100) }; }
+    var verdict = parseCriticVerdict(rawEval);
 
-    return json({ subtask_id: subtaskId, passed: !!verdict.passed, score: verdict.score || 0, reason: verdict.reason || '', provider: evalResult.provider });
+    return json({ subtask_id: subtaskId, passed: verdict.passed, score: verdict.score, reason: verdict.reason, provider: evalResult.provider });
   } catch(e) {
-    return json({ error: String(e) }, 500);
+    // 回 200 + error(非 500):呼叫端 call_worker_evaluate 讀的是 JSON body
+    return json({ error: String(e) });
   }
 }
+
+// ── Named exports for unit testing ──────────────────────────────────────────
+// The Cloudflare Worker runtime only uses the `export default { fetch }` above;
+// these additional named exports are inert at runtime and exist so the pure
+// helpers can be imported by test/worker.test.js. (Harmless to Cloudflare.)
+export { parseAgentResponse, friendlyError, getModel, getAgentModel, getWorkersAIModel, hasWorkersAI, runTool, parsePlan, parseCriticVerdict };
