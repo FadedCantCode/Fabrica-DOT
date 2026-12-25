@@ -306,7 +306,12 @@ async function runTool(name, input, memoryRef, env) {
     if (!VERCEL_URL) return 'run_neat unavailable (set DOT_VERCEL_URL in Worker)';
     try {
       var gens = parseInt(input) || 100;
-      var r = await fetch(VERCEL_URL + '/api/evolve?generations=' + gens);
+      // 若 Vercel 端有設 CRON_SECRET,/api/evolve 會要求 Bearer 授權。這裡帶上
+      // Worker 自己的 env.CRON_SECRET(需在 Cloudflare 設成跟 Vercel 相同的值),
+      // 否則有設 secret 時 run_neat 會吃 401。沒設時維持原本的無 header 行為。
+      var neatHeaders = {};
+      if (env && env.CRON_SECRET) neatHeaders['Authorization'] = 'Bearer ' + env.CRON_SECRET;
+      var r = await fetch(VERCEL_URL + '/api/evolve?generations=' + gens, { headers: neatHeaders });
       var d = await r.json();
       if (d.error || d.status === 'error') return 'run_neat error: ' + (d.error || 'unknown error from /api/evolve');
       return 'NEAT result after running ' + gens + ' NEW generations: total_gen=' + d.total_generations +
@@ -529,4 +534,4 @@ async function handleMeta(request, env) {
 // The Cloudflare Worker runtime only uses the `export default { fetch }` above;
 // these additional named exports are inert at runtime and exist so the pure
 // helpers can be imported by test/worker.test.js. (Harmless to Cloudflare.)
-export { parseAgentResponse, friendlyError, getModel, getAgentModel, getWorkersAIModel, hasWorkersAI };
+export { parseAgentResponse, friendlyError, getModel, getAgentModel, getWorkersAIModel, hasWorkersAI, runTool };

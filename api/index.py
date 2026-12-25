@@ -1199,7 +1199,7 @@ $inp.addEventListener('keydown',function(e){
     $inp.value='';$inp.style.height='auto';hideCmdPal();histIdx=-1;inputHist.unshift(text);
     if(text.startsWith('/')){runCmd(text.split(' ')[0],text.split(' ').slice(1).join(' '));return}
     if(text.startsWith('@')){openMemory();return}
-    if(text.indexOf('$')!==-1){
+    if(text.startsWith('$')){
       var goals=text.split(/\$+/).map(function(s){return s.trim()}).filter(Boolean);
       if(goals.length>1){busy=true;runGoalQueue(goals).finally(function(){busy=false});return}
       var single=goals[0]||text.replace(/^\$+/,'').trim();
