@@ -149,17 +149,39 @@ garbled goal.
 | `DOT_VERCEL_URL` | URL of the Vercel deployment, so the Worker can call back into it |
 | `AI` binding | Cloudflare Workers AI — must be added via Settings → Bindings, named exactly `AI` |
 
-## Known cruft / not yet cleaned up
+## Tests
 
-- `vercel.json` still routes `/api/chat` to `api/chat.js`, a file that no longer exists
-  in the repo (an earlier Node.js chat endpoint, abandoned after repeated 404s — chat now
-  goes browser → Worker directly). Dead route, harmless but should be removed.
-- `api/index.py` retains an old direct Groq/HuggingFace call path (`GROQ_KEY`, `HF_TOKEN`,
-  `HF_MODEL_ID`) from before chat moved to the Worker. Likely unreachable in the current
-  flow; not yet removed.
-- `train.py` (Colab LoRA fine-tuning on Qwen2.5-0.5B, pushed to HF Hub) was built early
-  on for a "train a small model on our own conversation data" direction. Untouched since,
-  unused while Groq/Workers AI remain primary.
+Both the Python engine and the Worker's agent-loop parsing are pure logic, so they can be
+tested with no Redis, no live Worker, and no API keys.
+
+**Python (NEAT engine + self-improve guards):**
+
+```bash
+pip install -r requirements-dev.txt
+pytest
+```
+
+- **`tests/test_neat_engine.py`** — encoding, genome clone isolation, deterministic forward
+  pass, MSE loss, mutation structural rules (add cap / prune floor), crossover size bounds,
+  `numerical_refine` never worsening loss, evolution actually improving best fitness,
+  state serialization round-trip, and `run_batch` returning a usable body offline.
+- **`tests/test_self_improve_integrity.py`** — regression tests for the self-improve safety
+  guard `check_task_integrity`, locking in the real incident where a renamed `TASKS` key
+  passed `ast.parse()` but left `TASK_ORDER` inconsistent and 500'd `/api/status`.
+
+**Worker (agent ReAct parser):**
+
+```bash
+node --test
+```
+
+- **`test/worker.test.js`** — `parseAgentResponse` (THOUGHT/ACTION/INPUT extraction, action
+  lowercasing, stripping trailing `(Note: ...)` tails, balancing/trimming JSON and array
+  inputs without corrupting nested braces, and tolerating non-string input), plus
+  `friendlyError` and the model/binding config helpers. These lock in the exact failure
+  modes seen in practice when a model drifts from the strict tool-call format.
+
+CI runs both suites on every push and pull request (`.github/workflows/tests.yml`).
 
 ## Honest current limitations
 
@@ -176,8 +198,12 @@ garbled goal.
 
 ## Local setup
 
-There isn't one — this project has never been run outside Vercel + Cloudflare's
-dashboards. To fork it: deploy `api/index.py` to Vercel, deploy `worker.js` to a
+The full system (chat, agent, self-improve) only runs on Vercel + Cloudflare + Upstash —
+there's no local runtime for those. But the NEAT engine and the self-improve safety guards
+can now be run and tested locally (see [Tests](#tests)); that's the fastest way to verify a
+change to the engine before deploying.
+
+To fork the full deployment: deploy `api/index.py` to Vercel, deploy `worker.js` to a
 Cloudflare Worker, connect an Upstash Redis database via the Vercel Storage marketplace,
 add the environment variables above, and add the Workers AI binding from the Cloudflare
 dashboard.
