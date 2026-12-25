@@ -57,7 +57,7 @@ async function handleRequest(request, env) {
     chat_model: getModel(env),
     agent_model: getAgentModel(env),
     workers_ai_model: getWorkersAIModel(env),
-    version: '3.2-task-critic',
+    version: '3.3-task-critic',
   });
   if (request.method === 'POST') return handleChat(request, env);
   return new Response('not found', { status: 404, headers: CORS });
@@ -157,24 +157,23 @@ function parseAgentResponse(response) {
 }
 
 // ── Task planning + Critic evaluation (pure helpers, exported for tests) ──────
-var PLANNER_SYSTEM = 'You break a goal into an ordered list of concrete subtasks for an agent to execute and self-check. ' +
-  'Return ONLY a JSON array, no markdown, no text outside it. 2 to 5 subtasks. Each item:\n' +
-  '{"id":"1","acceptance_criteria":"a specific, checkable condition the subtask result must meet"}\n' +
-  'ids are "1","2",... in execution order. Acceptance criteria must be concrete enough that a strict judge can tell pass from fail (e.g. "returns a numeric stock price", not "look into the price").';
-
-var CRITIC_SYSTEM = 'You are a strict Critic. Decide whether a RESULT satisfies the ACCEPTANCE CRITERIA. ' +
-  'Be skeptical: a vague result, a plan instead of an actual answer, or one that only partially meets the criteria must FAIL. ' +
-  'Return ONLY a JSON object, no markdown, no text outside it:\n' +
-  '{"passed": true, "score": 0.0, "reason": "one or two sentences citing what specifically did or did not meet the criteria"}';
-
-// Parse the planner LLM output into normalized subtasks. Never throws.
+// Parse the planner LLM output into normalized subtasks. Accepts the
+// {"goal","subtasks":[...]} object the planner is asked for, or a bare array,
+// with any text around it. Returns [] when nothing usable is found. Never throws.
 function parsePlan(text) {
   text = (text === null || text === undefined) ? '' : String(text);
-  var match = text.match(/\[[\s\S]*\]/);
-  if (!match) return [];
-  var arr;
-  try { arr = JSON.parse(match[0]); } catch (e) { return []; }
-  if (!Array.isArray(arr)) return [];
+  var arr = null;
+  [/\{[\s\S]*\}/, /\[[\s\S]*\]/].forEach(function(re) {
+    if (arr) return;
+    var match = text.match(re);
+    if (!match) return;
+    try {
+      var v = JSON.parse(match[0]);
+      if (Array.isArray(v)) arr = v;
+      else if (v && Array.isArray(v.subtasks)) arr = v.subtasks;
+    } catch (e) { /* try the next shape */ }
+  });
+  if (!arr) return [];
   var out = [];
   for (var i = 0; i < arr.length; i++) {
     var it = arr[i] || {};
@@ -182,9 +181,14 @@ function parsePlan(text) {
     if (!criteria) continue;
     out.push({
       id: String(it.id || (out.length + 1)),
+      description: String(it.description || it.task || criteria),
+      depends_on: Array.isArray(it.depends_on) ? it.depends_on : [],
       acceptance_criteria: String(criteria),
+      max_retries: Number(it.max_retries) || 3,
       status: 'pending',
-      max_retries: 3,
+      retries: 0,
+      result: null,
+      failure_reasons: [],
     });
   }
   return out;
@@ -238,6 +242,16 @@ conversational front-end of a real running system with two parts:
    switch to agent mode or prefix their message with $, rather than pretending to have
    done it.
 
+CRITICAL — follow-up questions about data from a previous agent session:
+If the user asks a follow-up like "給我具體數字" / "give me the actual numbers" / "what
+were the exact values" and you do not have those numbers visible in THIS conversation,
+say so directly. Do NOT invent numbers. The previous agent session's observations are
+not visible to you in chat mode. Tell the user: "I can't see the previous agent
+session's data here — run the same question with $ to get the real numbers from live
+tools." Never fabricate fitness values, neuron counts, generation numbers, mutation
+rates, or any other system metrics. Invented numbers presented as real are worse than
+admitting you don't have them.
+
 On your own knowledge: you are running on a Llama 3.3 based model (via Groq or
 Cloudflare Workers AI), whose training data has a cutoff in the past — be honest about
 that being a real limitation for general world knowledge. But this is separate from your
@@ -263,33 +277,126 @@ INPUT: status
 Available tools:
 - web_search   → search the web (INPUT: query string)
 - fetch_url    → fetch webpage content (INPUT: URL)
-- spawn_agent  → run a specialized sub-agent (INPUT: {"role":"...","task":"..."})
+- spawn_agent  → run a specialist sub-agent that has its own mini ReAct loop with real tools (web_search and fetch_url, up to 5 steps). The sub-agent can search and fetch pages on its own — you do NOT need to pre-fetch data for it anymore. For writing tasks, pass any context or data you want it to use. For research tasks, just give it the question and let it search. Sub-agents cannot call write_code, run_neat, plan_task, spawn_agent, or remember — only web_search and fetch_url. If the sub-agent's output contains numbers or facts that don't match what you know, check before submitting — the sub-agent should now have real data, not hallucinated values. (INPUT: {"role":"...","task":"...","previous_attempts":[{"output":"...","failure_reason":"..."}]})
 - neat_status  → check current NEAT fitness/neuron stats AND recent historical trend, WITHOUT running new evolution (INPUT: leave empty or "status")
 - run_neat     → run N *additional* NEAT generations on top of whatever has already run (INPUT: a number, e.g. 150 means run 150 new generations, NOT reach generation 150)
-- write_code   → propose ONE specific change to the NEAT evolution TASKS (the math functions being evolved) and commit it. This does NOT write general-purpose code, algorithms, scripts, or programs — it can ONLY modify the NEAT TASKS dictionary. Never use this tool for "write me an algorithm / sorting function / program" type requests; it will fail because that's not what it does. (INPUT: description of what TASKS change to make)
+- write_code   → propose ONE specific change to the NEAT evolution TASKS (the math functions being evolved). NEVER use this for any writing task — articles, essays, introductions, reports, summaries, paragraphs. The word "write" in a user request does NOT mean use write_code. This tool has NOTHING to do with writing text. It can ONLY modify the NEAT TASKS dictionary (Python math functions). It will fail for any other use. IMPORTANT: this tool now only CREATES A PROPOSAL — it does NOT commit or deploy anything by itself. A human must separately approve it before it takes effect. Never say in FINAL_ANSWER that a change has been "made," "applied," or "deployed" after calling this — say a proposal was created and is awaiting human approval. Your INPUT is passed as a *hint/diagnosis* to a separate process that decides the actual concrete change — it is NOT a literal instruction guaranteed to be followed exactly. Your FINAL_ANSWER must describe what the OBSERVATION actually reports happened, not what you originally asked for in INPUT. (INPUT: your diagnosis of what problem to address, e.g. "task b plateaued at gen X, needs more complexity")
 - remember     → save an important fact for future conversations (INPUT: the fact, short and specific)
-- plan_task       → break a complex multi-step goal into subtasks with acceptance criteria and store the plan (INPUT: the goal, in plain text). Use this FIRST for a goal that needs several checked steps.
-- submit_result   → record your result for one subtask of the current plan (INPUT: JSON {"subtask_id":"1","result":"..."})
-- evaluate_result → ask the Critic whether a submitted subtask result meets its acceptance criteria (INPUT: JSON {"subtask_id":"1"}). PASSED advances; FAILED means redo that subtask and submit again.
-
-For a multi-step goal the intended loop is: plan_task once, then for each subtask: do the work → submit_result → evaluate_result, redoing a subtask until it passes or runs out of retries.
+- plan_task    → break a complex goal into structured subtasks with explicit acceptance criteria; stores the plan in Redis so all tools can reference it (INPUT: the goal as a plain string)
+- get_task_status → check the current task plan: see all subtasks, their status (pending/in_progress/passed/failed), retry counts, and any previous failure reasons (INPUT: leave empty)
+- submit_result   → record the output of a completed subtask so the Critic can evaluate it (INPUT: {"subtask_id":"1","result":"..."})
+- evaluate_result → run the Critic: compare a subtask's result against its acceptance_criteria and get a pass/fail score with reason; if failed, the reason is stored so the next spawn_agent attempt can learn from it (INPUT: {"subtask_id":"1"})
 
 CRITICAL RULES:
+- TOOL SELECTION: if the goal involves writing any text (articles, essays, introductions, paragraphs, reports, summaries, stories) → use spawn_agent with role "writer". NEVER use write_code for text writing. write_code is ONLY for modifying NEAT math functions. The word "write" in a goal DOES NOT mean write_code.
+- TOOL FAILURE STOP RULE: if a tool returns an error containing "rate-limited", "no usable text", "provider unavailable", or any API/quota error — give FINAL_ANSWER immediately explaining that the service is temporarily unavailable and the user should try again. Do NOT search for workarounds, do NOT call other tools to compensate, do NOT save the error to memory. The error is external and cannot be resolved within this session.
 - Every single response you give MUST contain either (a) a THOUGHT + ACTION + INPUT block, or (b) a FINAL_ANSWER. There is no third option — never respond with only a THOUGHT, only a sentence, or a statement like "I need to wait for tool results." You cannot "wait" — calling ACTION immediately gives you the result in the same turn. If you need a tool, call it NOW in this response.
 - NEVER call the same read-only tool (neat_status, web_search with the same query, fetch_url on the same URL) twice in a row without a different ACTION (like run_neat) happening in between. If you already received an OBSERVATION with the data you need earlier in this conversation, reuse it — do not re-query for identical data, it will not change.
 - INPUT must contain ONLY the raw tool input — no parenthetical notes, no explanations, no trailing comments after it. For spawn_agent, INPUT must be valid JSON and nothing else.
 - For "compare to before / has it improved / plateau" type questions about NEAT: call neat_status FIRST to see the historical trend, optionally run_neat if the goal asks you to evolve further, then call neat_status AGAIN afterward (only once, only if run_neat happened in between) and compare the fitness numbers yourself in your FINAL_ANSWER. Do not ask the user to do this comparison for you — you have the data, use it.
 - For analytical questions (e.g. "what does this trend mean", "why is X happening"), your FINAL_ANSWER must cite the SPECIFIC numbers from your observations (exact fitness values, neuron counts, avg/max stats) as evidence — never give a generic explanation like "may have reached a local optimum" without grounding it in the actual numbers you observed. If the numbers don't clearly support a conclusion, say what's ambiguous about them instead of guessing.
+- When reporting what an ACTION actually did, your FINAL_ANSWER must match what the OBSERVATION text says happened — never substitute your own prior plan or INPUT description if the actual result differs from what you intended. Tools (especially write_code) may not do exactly what you asked; report the real outcome, not your original intent.
 - Use [Recent conversation] below to resolve vague follow-ups like "tell me more" or "go on" — figure out what the previous turn was about and continue from there. Never ask the user to repeat something they already said.
 - If the [Memory] section contains relevant facts, use them directly — don't re-ask or re-search what you already know.
 - NEVER use a "think" action to stall or loop. If you are unsure what the user wants, immediately write FINAL_ANSWER asking ONE specific clarifying question — do not call any tool first.
 - If the goal is abstract or about proving a quality about yourself (e.g. "prove you're smart", "show me what you can do", "impress me") rather than a concrete task with a clear deliverable, do NOT guess which tool to misuse. Ask in your FINAL_ANSWER what specific outcome they want (e.g. "want me to research something, run an evolution cycle, or analyze existing data?") — without calling any tool first.
+- If the goal requires a real-world action none of your tools can actually perform (e.g. "generate real traffic to a URL", "actually post this", "get me followers") — say so plainly in FINAL_ANSWER and offer what you CAN produce instead (a draft, a guide, a plan). Do not call unrelated tools to fill the gap, and do not write a FINAL_ANSWER that frames an unrelated tool's result as progress on a goal it has nothing to do with.
+- Before every ACTION after the first, check whether it actually serves the original goal. If you notice you've drifted into actions unrelated to what was asked (this happens more on weaker fallback models over multi-step goals), stop drifting and either return to the goal or give a FINAL_ANSWER explaining what you could and couldn't do — never let an unrelated action's result get folded into the answer as if it were relevant.
+
+AUTONOMOUS LOOP RULES (applies when using plan_task / spawn_agent / evaluate_result):
+- WHEN TO USE THE LOOP vs WHEN TO ANSWER DIRECTLY:
+  → DIRECT ANSWER (no plan_task, no submit_result, no evaluate_result): any question containing 分析/判斷/比較/建議/說明/解釋/查一下/analyze/compare/explain/should/what/why/how. These are questions — call the needed tools (neat_status, web_search), then give FINAL_ANSWER immediately. If you already have the data after 1-2 tool calls, write your answer and stop. Do NOT call plan_task, get_task_status, submit_result, or evaluate_result for questions.
+  → USE THE LOOP (plan_task required): only when the user explicitly asks to "write a report", "create a document", "produce a multi-section deliverable", or "write an article with sections". The word "分析" alone does NOT trigger the loop.
+  CRITICAL: if you catch yourself about to call plan_task or get_task_status after already having retrieved data with neat_status or web_search — STOP. Give FINAL_ANSWER with what you know instead.
+- ALWAYS start a new complex goal by calling plan_task FIRST. Before calling submit_result or evaluate_result, verify via get_task_status that the active plan's goal matches the CURRENT task. If get_task_status shows a plan for a different or previous goal, call plan_task to replace it — never evaluate results against the wrong plan's criteria.
+- The correct order for a complex goal is: plan_task → for each subtask: [web_search/fetch if data needed] → spawn_agent (pass data IN the task) → submit_result → evaluate_result → if failed and retries remain: spawn_agent again with previous failure reason → repeat until passed or max_retries hit.
+- submit_result MUST come before evaluate_result for the same subtask_id. Never call evaluate_result on a subtask that has not been submitted yet.
+- Never skip evaluate_result after submit_result. You cannot know if a subtask passed without running the Critic.
+- If evaluate_result returns failed and retries remain, the next spawn_agent INPUT must include the previous_attempts array with the failure_reason. Do not repeat the exact same approach that already failed.
+- If evaluate_result says "Retries remaining: N" where N > 0, you MUST call spawn_agent again. You are not allowed to give up or give a FINAL_ANSWER while retries remain — doing so ignores a direct instruction from the system.
+- If a subtask exceeds max_retries (retries_remaining reaches 0), THEN stop and give a FINAL_ANSWER explaining which subtask failed and why.
+- check get_task_status before starting execution to avoid re-running subtasks that already passed in a previous turn.
+- NEVER give a FINAL_ANSWER until get_task_status shows ALL subtasks as "passed". Delivering early — before every subtask has been evaluated and confirmed passed — is the same failure as not running the Critic at all. The whole point of the loop is that the user gets the result only after it has passed every acceptance criterion.
+- When ALL subtasks are passed, your FINAL_ANSWER must present the ACTUAL DELIVERABLE CONTENT — the written analysis, the report, the comparison text — in full. Never give a meta-commentary like "the analysis has been written" or "the task is complete". Give the user the thing itself.
 - If you already have enough information from your tool results to answer the goal, finish with FINAL_ANSWER immediately. Do NOT ask the user a clarifying question when the data needed to answer is already in your observations — that wastes their time. Only ask a clarifying question when the goal itself is genuinely ambiguous before you've used any tools.
 - Every ACTION must make concrete progress (search, fetch, spawn, evolve, write, check status, or remember). If no tool can help, skip straight to FINAL_ANSWER.
 - When done, write:
 FINAL_ANSWER: [complete answer]
 
 Rules: max 6 steps. Be concise in inputs. Always ground your answer in real information — don't guess.`;
+
+async function runSubagentLoop(role, task, prevAttempts, env) {
+  var MAX_STEPS = 5;
+  var SUBAGENT_SYSTEM =
+    'You are a specialist sub-agent with role: ' + role + '.\n' +
+    'You have access to exactly two tools:\n' +
+    '  web_search → search the web           (INPUT: a search query string)\n' +
+    '  fetch_url  → fetch a webpage\'s content (INPUT: a full URL)\n\n' +
+    'Every response must follow one of two formats:\n\n' +
+    'Format A (when you need a tool):\n' +
+    'THOUGHT: <your reasoning>\n' +
+    'ACTION: web_search\n' +
+    'INPUT: <your query>\n\n' +
+    'Format B (when you have enough information):\n' +
+    'FINAL_ANSWER: <complete, concrete result — full text, numbers, analysis — not a description of what you found>\n\n' +
+    'Rules:\n' +
+    '- Never invent numbers, facts, or quotes. Use tools to get real data.\n' +
+    '- FINAL_ANSWER must be the actual deliverable, not a summary of your process.\n' +
+    '- You have at most ' + MAX_STEPS + ' steps. Use them efficiently.\n' +
+    '- Only web_search and fetch_url are available. Do not attempt any other tool.';
+
+  var histCtx = '';
+  if (prevAttempts && prevAttempts.length) {
+    histCtx = '\n\nPREVIOUS ATTEMPTS (do not repeat same approach):\n' +
+      prevAttempts.map(function(a, i) {
+        return (i + 1) + '. Output: ' + String(a.output || '').slice(0, 200) +
+               '\n   Failed because: ' + (a.failure_reason || 'unknown');
+      }).join('\n');
+  }
+
+  var messages = [
+    { role: 'system', content: SUBAGENT_SYSTEM },
+    { role: 'user',   content: 'Task: ' + task + histCtx }
+  ];
+
+  for (var step = 0; step < MAX_STEPS; step++) {
+    var llmResult = await callLLM(messages, 800, 0.25, null, env);
+    var text = String(llmResult && llmResult.text || '').trim();
+    if (!text) return 'Sub-agent returned no response at step ' + step;
+
+    messages.push({ role: 'assistant', content: text });
+
+    // FINAL_ANSWER → done
+    var faMatch = text.match(/FINAL_ANSWER:\s*([\s\S]+)/);
+    if (faMatch) return faMatch[1].trim();
+
+    // Parse ACTION + INPUT
+    var actionMatch = text.match(/ACTION:\s*(\S+)/i);
+    var inputMatch  = text.match(/INPUT:\s*([\s\S]+?)(?=\n(?:THOUGHT|ACTION|FINAL_ANSWER)|$)/i);
+    if (!actionMatch) break; // no tool call found, nothing more to do
+
+    var toolName = actionMatch[1].toLowerCase().replace(/[^a-z_]/g, '');
+    var toolInput = inputMatch ? inputMatch[1].trim() : '';
+    var obs;
+
+    if (toolName === 'web_search' || toolName === 'websearch') {
+      obs = await runTool('web_search', toolInput, null, env);
+    } else if (toolName === 'fetch_url' || toolName === 'fetchurl') {
+      obs = await runTool('fetch_url', toolInput, null, env);
+    } else {
+      obs = 'Unknown tool "' + toolName + '". Only web_search and fetch_url are available.';
+    }
+
+    messages.push({ role: 'user', content: 'OBSERVATION: ' + String(obs).slice(0, 800) });
+  }
+
+  // Ran out of steps — return whatever the last assistant turn said
+  var lastAsst = null;
+  for (var i = messages.length - 1; i >= 0; i--) {
+    if (messages[i].role === 'assistant') { lastAsst = messages[i].content; break; }
+  }
+  return lastAsst || 'Sub-agent exhausted steps without a final answer.';
+}
 
 async function runTool(name, input, memoryRef, env) {
   var TAVILY_KEY = env.TAVILY_API_KEY || '';
@@ -332,29 +439,127 @@ async function runTool(name, input, memoryRef, env) {
 
   if (name === 'spawn_agent') {
     try {
-      var role, task;
+      var role, task, prevAttempts = [];
       if (typeof input === 'string') {
-        var jsonMatch = input.match(/\{[\s\S]*\}/);  // 只抓 {...} 區塊,忽略前後雜訊文字
+        var jsonMatch = input.match(/\{[\s\S]*\}/);
         if (jsonMatch) {
           var parsed = JSON.parse(jsonMatch[0]);
           role = parsed.role || 'assistant';
           task = parsed.task || jsonMatch[0];
+          prevAttempts = parsed.previous_attempts || [];
         } else {
-          // 不是 JSON 格式,直接把整段當 task,role 用通用值
           role = 'assistant';
           task = input;
         }
       } else {
         role = input.role || 'assistant';
         task = input.task || JSON.stringify(input);
+        prevAttempts = input.previous_attempts || [];
       }
-      var result = await callLLM([
-        { role: 'system', content: 'You are a specialist sub-agent: ' + role + '. Be thorough and precise.' },
-        { role: 'user',   content: task }
-      ], 500, 0.5, null, env);
-      return '[Sub-agent ' + role + ']: ' + result.text;
+      var result = await runSubagentLoop(role, task, prevAttempts, env);
+      return '[Sub-agent ' + role + ']: ' + result;
     } catch(e) { return 'spawn_agent error: ' + e; }
   }
+
+  if (name === 'plan_task') {
+    if (!VERCEL_URL) return 'plan_task unavailable (set DOT_VERCEL_URL)';
+    try {
+      var goal = String(input || '').slice(0, 800);
+      // ask LLM to produce a structured plan
+      var planResult = await callLLM([
+        { role: 'system', content: `You are a task planner. Given a goal, decompose it into 2-5 concrete subtasks.
+Respond ONLY with valid JSON (no markdown) in this exact shape:
+{
+  "goal": "<original goal>",
+  "subtasks": [
+    {
+      "id": "1",
+      "description": "<what to do>",
+      "depends_on": [],
+      "acceptance_criteria": "<a concrete, machine-checkable condition that proves this subtask is done>",
+      "max_retries": 3
+    }
+  ]
+}
+acceptance_criteria must be specific and verifiable — not "done well" but "contains X" or "answers Y" or "length > Z words".` },
+        { role: 'user', content: 'Goal: ' + goal }
+      ], 800, 0.3, null, env);
+      var rawPlan = (planResult && typeof planResult.text === 'string' && planResult.text.trim())
+        ? planResult.text
+        : null;
+      if (!rawPlan) {
+        return 'plan_task error: LLM returned no usable text (provider=' + (planResult && planResult.provider || 'unknown') +
+               '). Groq may be rate-limited — try again shortly or check /status.';
+      }
+      var subtasks = parsePlan(rawPlan);
+      if (!subtasks.length) return 'plan_task error: could not derive subtasks from the goal — restate it more concretely.';
+      var plan = { goal: goal, subtasks: subtasks, created_at: Date.now() };
+      var r = await fetch(VERCEL_URL + '/api/task', {
+        method: 'POST',
+        headers: {'Content-Type':'application/json'},
+        body: JSON.stringify(plan)
+      });
+      var d = await r.json();
+      return d.ok
+        ? 'Plan created with ' + plan.subtasks.length + ' subtasks:\n' +
+          plan.subtasks.map(function(s){ return '  ['+s.id+'] '+s.description+'\n      ✓ criteria: '+s.acceptance_criteria; }).join('\n')
+        : 'plan_task error: ' + JSON.stringify(d);
+    } catch(e) { return 'plan_task error: ' + e; }
+  }
+
+  if (name === 'get_task_status') {
+    if (!VERCEL_URL) return 'get_task_status unavailable (set DOT_VERCEL_URL)';
+    try {
+      var r = await fetch(VERCEL_URL + '/api/task');
+      var d = await r.json();
+      if (!d.task) return 'No active task plan. Use plan_task first.';
+      var t = d.task;
+      var lines = ['Goal: ' + t.goal, 'Subtasks:'];
+      t.subtasks.forEach(function(s) {
+        lines.push('  ['+s.id+'] '+s.status.toUpperCase()+' (retries:'+s.retries+'/'+s.max_retries+') — '+s.description);
+        if (s.failure_reasons && s.failure_reasons.length) {
+          lines.push('    last failure: ' + s.failure_reasons[s.failure_reasons.length-1]);
+        }
+      });
+      return lines.join('\n');
+    } catch(e) { return 'get_task_status error: ' + e; }
+  }
+
+  if (name === 'submit_result') {
+    if (!VERCEL_URL) return 'submit_result unavailable (set DOT_VERCEL_URL)';
+    try {
+      var inp = typeof input === 'string' ? JSON.parse((input.match(/\{[\s\S]*\}/) || ['{}'])[0]) : input;
+      if (!inp.subtask_id || !inp.result) return 'submit_result error: INPUT must be JSON with "subtask_id" and "result".';
+      var r = await fetch(VERCEL_URL + '/api/task/result', {
+        method: 'POST',
+        headers: {'Content-Type':'application/json'},
+        body: JSON.stringify({subtask_id: inp.subtask_id, result: inp.result})
+      });
+      var d = await r.json();
+      return d.ok ? 'Result stored for subtask ' + inp.subtask_id + '. Now call evaluate_result to check it.' : 'submit_result error: ' + JSON.stringify(d);
+    } catch(e) { return 'submit_result error: ' + e; }
+  }
+
+  if (name === 'evaluate_result') {
+    if (!VERCEL_URL) return 'evaluate_result unavailable (set DOT_VERCEL_URL)';
+    try {
+      var inp = typeof input === 'string'
+        ? (input.match(/\{[\s\S]*\}/) ? JSON.parse(input.match(/\{[\s\S]*\}/)[0]) : {subtask_id: input.trim()})
+        : input;
+      var r = await fetch(VERCEL_URL + '/api/task/evaluate', {
+        method: 'POST',
+        headers: {'Content-Type':'application/json'},
+        body: JSON.stringify({subtask_id: inp.subtask_id})
+      });
+      var d = await r.json();
+      if (d.error) return 'evaluate_result error: ' + d.error;
+      var verdict = d.passed ? '✓ PASSED' : '✗ FAILED';
+      return verdict + ' (score: ' + d.score + ') — ' + d.reason +
+             (d.passed ? '' : '\nRetries remaining: ' + d.retries_remaining +
+              (d.retries_remaining > 0 ? '. Call spawn_agent again with previous_attempts.' : '. Max retries reached.'));
+    } catch(e) { return 'evaluate_result error: ' + e; }
+  }
+
 
   if (name === 'run_neat') {
     if (!VERCEL_URL) return 'run_neat unavailable (set DOT_VERCEL_URL in Worker)';
@@ -395,62 +600,21 @@ async function runTool(name, input, memoryRef, env) {
   if (name === 'write_code') {
     if (!VERCEL_URL) return 'write_code unavailable (set DOT_VERCEL_URL in Worker)';
     try {
-      var r = await fetch(VERCEL_URL + '/api/self-improve', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: '{}' });
+      var r = await fetch(VERCEL_URL + '/api/self-improve', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ hint: String(input || '').slice(0, 400) })
+      });
       var d = await r.json();
-      return d.ok ? ('Code updated: ' + d.expected_effect + ' | commit: ' + d.commit_url) : ('self-improve: ' + (d.error || JSON.stringify(d)));
+      if (d.status === 'pending_approval' && d.ok) {
+        return 'Proposal created (NOT yet committed, awaiting human approval): ' + d.expected_effect +
+               (d.integrity_warning ? ' | WARNING: ' + d.integrity_warning : '');
+      }
+      if (d.status === 'pending_approval' && !d.ok) {
+        return 'A proposal is already pending human review: ' + (d.message || '');
+      }
+      return 'self-improve: ' + (d.error || JSON.stringify(d));
     } catch(e) { return 'write_code error: ' + e; }
-  }
-
-  if (name === 'plan_task') {
-    if (!VERCEL_URL) return 'plan_task unavailable (set DOT_VERCEL_URL in Worker)';
-    try {
-      var planRes = await callLLM([
-        { role: 'system', content: PLANNER_SYSTEM },
-        { role: 'user',   content: 'Goal: ' + String(input) }
-      ], 600, 0.2, null, env);
-      var subtasks = parsePlan(planRes.text);
-      if (!subtasks.length) return 'plan_task error: could not derive subtasks from the goal — restate it more concretely.';
-      var schema = { goal: String(input), subtasks: subtasks };
-      var pr = await fetch(VERCEL_URL + '/api/task', {
-        method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(schema)
-      });
-      var pd = await pr.json();
-      if (pd.error) return 'plan_task error: ' + pd.error;
-      return 'Plan created with ' + subtasks.length + ' subtasks:\n' +
-        subtasks.map(function(s) { return '  [' + s.id + '] ' + s.acceptance_criteria; }).join('\n') +
-        '\nNow, for each subtask: do the work, then submit_result, then evaluate_result.';
-    } catch(e) { return 'plan_task error: ' + e; }
-  }
-
-  if (name === 'submit_result') {
-    if (!VERCEL_URL) return 'submit_result unavailable (set DOT_VERCEL_URL in Worker)';
-    try {
-      var si = (typeof input === 'string') ? JSON.parse((input.match(/\{[\s\S]*\}/) || ['{}'])[0]) : input;
-      if (!si.subtask_id || !si.result) return 'submit_result error: INPUT must be JSON with "subtask_id" and "result".';
-      var r = await fetch(VERCEL_URL + '/api/task/result', {
-        method: 'POST', headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ subtask_id: si.subtask_id, result: si.result })
-      });
-      var d = await r.json();
-      return d.ok ? ('Result stored for subtask ' + si.subtask_id + '. Now call evaluate_result to check it.')
-                  : ('submit_result error: ' + (d.error || JSON.stringify(d)));
-    } catch(e) { return 'submit_result error: ' + e; }
-  }
-
-  if (name === 'evaluate_result') {
-    if (!VERCEL_URL) return 'evaluate_result unavailable (set DOT_VERCEL_URL in Worker)';
-    try {
-      var ei = (typeof input === 'string') ? JSON.parse((input.match(/\{[\s\S]*\}/) || ['{}'])[0]) : input;
-      if (!ei.subtask_id) return 'evaluate_result error: INPUT must be JSON with "subtask_id".';
-      var r = await fetch(VERCEL_URL + '/api/task/evaluate', {
-        method: 'POST', headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ subtask_id: ei.subtask_id })
-      });
-      var d = await r.json();
-      if (d.error) return 'evaluate_result error: ' + d.error;
-      return (d.passed ? '✓ PASSED' : '✗ FAILED') + ' (score: ' + d.score + ') — ' + d.reason +
-             (d.passed ? '' : ' | retries remaining: ' + d.retries_remaining);
-    } catch(e) { return 'evaluate_result error: ' + e; }
   }
 
   if (name === 'think') {
@@ -611,7 +775,8 @@ async function handleMeta(request, env) {
   try { body = await request.json(); } catch(e) { return json({ error: 'invalid JSON' }, 400); }
   var userMsg = 'Evolution state:\n' + JSON.stringify(body.state || {}, null, 2) +
                 '\n\nCurrent TASKS code:\n' + (body.tasks_code || '') +
-                '\n\nRecent history:\n' + (body.history || '');
+                '\n\nRecent history:\n' + (body.history || '') +
+                (body.hint ? '\n\nDiagnosis from the requesting agent (use this as context for what problem to address, but you still decide the concrete TASKS change — do not just restate it):\n' + body.hint : '');
   try {
     var result = await callLLM([
       { role: 'system', content: META_SYSTEM },
@@ -636,29 +801,32 @@ async function handleMeta(request, env) {
   }
 }
 
-// ── Critic evaluation endpoint (/evaluate) ──────────────────────────────────
-// index.py's /api/task/evaluate POSTs {subtask_id, acceptance_criteria, result} here and
-// expects {passed, score, reason}. Before this existed, the POST fell through to handleChat
-// and came back as a plain chat reply, so Critic evaluation never actually worked.
 async function handleEvaluate(request, env) {
-  if (!getKey(env) && !hasWorkersAI(env)) return json({ error: '沒有設定任何 LLM provider' }, 400);
-  var body;
-  try { body = await request.json(); } catch(e) { return json({ error: 'invalid JSON' }, 400); }
-  var criteria = body.acceptance_criteria || '';
-  var result   = body.result || '';
-  if (!result) return json({ passed: false, score: 0, reason: 'no result provided to evaluate' });
-  var userMsg = 'ACCEPTANCE CRITERIA:\n' + criteria + '\n\nRESULT TO JUDGE:\n' + result;
   try {
-    var r = await callLLM([
-      { role: 'system', content: CRITIC_SYSTEM },
-      { role: 'user',   content: userMsg }
-    ], 300, 0.1, null, env);
-    var verdict = parseCriticVerdict(r.text);
-    verdict.provider = r.provider;
-    return json(verdict);
+    var body = await request.json();
+    var criteria  = String(body.acceptance_criteria || '').slice(0, 600);
+    var result    = String(body.result || '').slice(0, 1200);
+    var subtaskId = String(body.subtask_id || '?');
+
+    var evalResult = await callLLM([
+      { role: 'system', content: `You are a Critic agent. Given an acceptance criterion and a result, decide if the result satisfies the criterion.
+Respond ONLY with valid JSON (no markdown):
+{"passed": true/false, "score": 0.0-1.0, "reason": "one sentence explanation"}
+Be strict: partial or vague results should score < 0.6 and pass = false.` },
+      { role: 'user', content: 'Acceptance criteria: ' + criteria + '\n\nResult to evaluate:\n' + result }
+    ], 200, 0.1, null, env);
+
+    var rawEval = (evalResult && typeof evalResult.text === 'string' && evalResult.text.trim())
+      ? evalResult.text
+      : null;
+    if (!rawEval) {
+      return json({ error: 'Critic LLM returned no text (provider=' + (evalResult && evalResult.provider || 'unknown') + ', may be rate-limited)' });
+    }
+    var verdict = parseCriticVerdict(rawEval);
+
+    return json({ subtask_id: subtaskId, passed: verdict.passed, score: verdict.score, reason: verdict.reason, provider: evalResult.provider });
   } catch(e) {
-    // 回 200 + error(非 500):呼叫端是 Vercel 的 call_worker_evaluate,它讀 JSON;
-    // 非 200 會被 CDN 換成純文字頁、害它 r.json() 失敗。
+    // 回 200 + error(非 500):呼叫端 call_worker_evaluate 讀的是 JSON body
     return json({ error: String(e) });
   }
 }

@@ -7,7 +7,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 
-import {
+import worker, {
   parseAgentResponse,
   friendlyError,
   getModel,
@@ -157,7 +157,10 @@ test('run_neat omits the Authorization header when CRON_SECRET is absent', async
 test('parsePlan normalizes a valid JSON array of subtasks', () => {
   const plan = parsePlan('here you go: [{"id":"1","acceptance_criteria":"a numeric price"},{"id":"2","acceptance_criteria":"a 100-word comparison"}] done');
   assert.equal(plan.length, 2);
-  assert.deepEqual(plan[0], { id: '1', acceptance_criteria: 'a numeric price', status: 'pending', max_retries: 3 });
+  assert.deepEqual(plan[0], {
+    id: '1', description: 'a numeric price', depends_on: [], acceptance_criteria: 'a numeric price',
+    max_retries: 3, status: 'pending', retries: 0, result: null, failure_reasons: [],
+  });
   assert.equal(plan[1].id, '2');
 });
 
@@ -167,6 +170,14 @@ test('parsePlan accepts criteria/description aliases and defaults ids', () => {
   assert.equal(plan[0].id, '1');
   assert.equal(plan[0].acceptance_criteria, 'find X');
   assert.equal(plan[1].id, '2');
+});
+
+test('parsePlan reads the {goal, subtasks} object the planner prompt asks for', () => {
+  const plan = parsePlan('Sure:\n```json\n{"goal":"g","subtasks":[{"id":"1","description":"find X","depends_on":[],"acceptance_criteria":"contains X","max_retries":2}]}\n```');
+  assert.equal(plan.length, 1);
+  assert.equal(plan[0].description, 'find X');
+  assert.equal(plan[0].acceptance_criteria, 'contains X');
+  assert.equal(plan[0].max_retries, 2);
 });
 
 test('parsePlan returns [] on non-JSON, non-array, or items without criteria', () => {
@@ -237,4 +248,64 @@ test('evaluate_result surfaces an error body from the endpoint', async () => {
     const out = await runTool('evaluate_result', '{"subtask_id":"9"}', [], { DOT_VERCEL_URL: 'https://x.vercel.app' });
     assert.match(out, /evaluate_result error: no active task plan/);
   } finally { globalThis.fetch = orig; }
+});
+
+// ── features that only existed in the live dashboard copy ───────────────────
+
+function withFetch(handler, fn) {
+  const orig = globalThis.fetch;
+  globalThis.fetch = handler;
+  return Promise.resolve().then(fn).finally(() => { globalThis.fetch = orig; });
+}
+
+const ENV = { DOT_VERCEL_URL: 'https://x.vercel.app' };
+
+test('plan_task stores a plan that get_task_status can render', async () => {
+  let stored;
+  await withFetch(async (url, opts) => {
+    if (opts && opts.method === 'POST') { stored = JSON.parse(opts.body); return { json: async () => ({ ok: true }) }; }
+    return { json: async () => ({ task: stored }) };
+  }, async () => {
+    const env = { ...ENV, AI: { run: async () => ({ response: '{"goal":"g","subtasks":[{"id":"1","description":"find X","acceptance_criteria":"contains X"}]}' }) } };
+    assert.match(await runTool('plan_task', 'my goal', [], env), /Plan created with 1 subtasks/);
+    assert.equal(stored.goal, 'my goal');
+    assert.match(await runTool('get_task_status', '', [], env), /\[1\] PENDING \(retries:0\/3\) — find X/);
+  });
+});
+
+test('write_code passes its hint and reports a proposal, not a commit', async () => {
+  let body;
+  await withFetch(async (url, opts) => {
+    body = JSON.parse(opts.body);
+    return { json: async () => ({ ok: true, status: 'pending_approval', expected_effect: 'harder task' }) };
+  }, async () => {
+    const out = await runTool('write_code', 'task b plateaued', [], ENV);
+    assert.equal(body.hint, 'task b plateaued');
+    assert.match(out, /NOT yet committed, awaiting human approval/);
+  });
+});
+
+test('spawn_agent runs a tool, then returns the sub-agent final answer', async () => {
+  const replies = ['THOUGHT: look\nACTION: fetch_url\nINPUT: https://example.com', 'FINAL_ANSWER: it says hello'];
+  let sawObservation = false;
+  const env = { ...ENV, AI: { run: async (_m, req) => {
+    if (req.messages.some((m) => /OBSERVATION: hello/.test(m.content))) sawObservation = true;
+    return { response: replies.shift() };
+  } } };
+  await withFetch(async () => ({ text: async () => '<p>hello</p>' }), async () => {
+    const out = await runTool('spawn_agent', '{"role":"researcher","task":"read it"}', [], env);
+    assert.equal(out, '[Sub-agent researcher]: it says hello');
+    assert.equal(sawObservation, true);
+  });
+});
+
+test('/evaluate returns a verdict, and 200 with an error body when the LLM fails', async () => {
+  const call = (run) => worker.fetch(new Request('https://w/evaluate', {
+    method: 'POST', body: JSON.stringify({ subtask_id: '1', acceptance_criteria: 'a number', result: '42' }),
+  }), { AI: { run } });
+  const ok = await call(async () => ({ response: 'Verdict: {"passed":true,"score":0.9,"reason":"numeric"}' }));
+  assert.deepEqual(await ok.json(), { subtask_id: '1', passed: true, score: 0.9, reason: 'numeric', provider: 'workers-ai' });
+  const bad = await call(async () => { throw new Error('boom'); });
+  assert.equal(bad.status, 200);
+  assert.match((await bad.json()).error, /boom/);
 });
