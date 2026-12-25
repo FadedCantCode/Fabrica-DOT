@@ -15,6 +15,8 @@ import {
   getWorkersAIModel,
   hasWorkersAI,
   runTool,
+  parsePlan,
+  parseCriticVerdict,
 } from '../worker.js';
 
 // ── parseAgentResponse: happy path ──────────────────────────────────────────
@@ -148,4 +150,91 @@ test('run_neat omits the Authorization header when CRON_SECRET is absent', async
   } finally {
     globalThis.fetch = orig;
   }
+});
+
+// ── parsePlan (planner output → normalized subtasks) ────────────────────────
+
+test('parsePlan normalizes a valid JSON array of subtasks', () => {
+  const plan = parsePlan('here you go: [{"id":"1","acceptance_criteria":"a numeric price"},{"id":"2","acceptance_criteria":"a 100-word comparison"}] done');
+  assert.equal(plan.length, 2);
+  assert.deepEqual(plan[0], { id: '1', acceptance_criteria: 'a numeric price', status: 'pending', max_retries: 3 });
+  assert.equal(plan[1].id, '2');
+});
+
+test('parsePlan accepts criteria/description aliases and defaults ids', () => {
+  const plan = parsePlan('[{"description":"find X"},{"criteria":"summarize X"}]');
+  assert.equal(plan.length, 2);
+  assert.equal(plan[0].id, '1');
+  assert.equal(plan[0].acceptance_criteria, 'find X');
+  assert.equal(plan[1].id, '2');
+});
+
+test('parsePlan returns [] on non-JSON, non-array, or items without criteria', () => {
+  assert.deepEqual(parsePlan('no json here'), []);
+  assert.deepEqual(parsePlan('{"id":"1"}'), []);        // object, not array
+  assert.deepEqual(parsePlan('[{"id":"1"}]'), []);      // item has no criteria -> skipped
+  assert.deepEqual(parsePlan(null), []);
+});
+
+// ── parseCriticVerdict (critic output → verdict) ────────────────────────────
+
+test('parseCriticVerdict reads a clean verdict', () => {
+  const v = parseCriticVerdict('{"passed":true,"score":0.9,"reason":"meets it"}');
+  assert.deepEqual(v, { passed: true, score: 0.9, reason: 'meets it' });
+});
+
+test('parseCriticVerdict clamps score to [0,1] and coerces types', () => {
+  assert.equal(parseCriticVerdict('{"passed":true,"score":5}').score, 1);
+  assert.equal(parseCriticVerdict('{"passed":false,"score":-3}').score, 0);
+  // non-finite score falls back to passed?1:0
+  assert.equal(parseCriticVerdict('{"passed":true,"reason":"x"}').score, 1);
+  assert.equal(parseCriticVerdict('{"passed":false,"reason":"x"}').score, 0);
+});
+
+test('parseCriticVerdict fails safe on missing/invalid JSON', () => {
+  assert.equal(parseCriticVerdict('the result looks fine').passed, false);
+  assert.equal(parseCriticVerdict('{not valid json}').passed, false);
+});
+
+// ── submit_result / evaluate_result tool dispatch (mocked fetch) ────────────
+
+test('submit_result posts subtask_id+result and reports stored', async () => {
+  let captured;
+  const orig = globalThis.fetch;
+  globalThis.fetch = async (url, opts) => { captured = { url, opts }; return { json: async () => ({ ok: true, subtask_id: '1' }) }; };
+  try {
+    const out = await runTool('submit_result', '{"subtask_id":"1","result":"2410"}', [], { DOT_VERCEL_URL: 'https://x.vercel.app' });
+    assert.match(captured.url, /\/api\/task\/result$/);
+    assert.deepEqual(JSON.parse(captured.opts.body), { subtask_id: '1', result: '2410' });
+    assert.match(out, /Result stored for subtask 1/);
+  } finally { globalThis.fetch = orig; }
+});
+
+test('submit_result rejects input missing required fields without calling fetch', async () => {
+  let called = false;
+  const orig = globalThis.fetch;
+  globalThis.fetch = async () => { called = true; return { json: async () => ({}) }; };
+  try {
+    const out = await runTool('submit_result', '{"subtask_id":"1"}', [], { DOT_VERCEL_URL: 'https://x.vercel.app' });
+    assert.match(out, /must be JSON with "subtask_id" and "result"/);
+    assert.equal(called, false);
+  } finally { globalThis.fetch = orig; }
+});
+
+test('evaluate_result formats a PASSED verdict from /api/task/evaluate', async () => {
+  const orig = globalThis.fetch;
+  globalThis.fetch = async () => ({ json: async () => ({ passed: true, score: 1, reason: 'numeric price returned' }) });
+  try {
+    const out = await runTool('evaluate_result', '{"subtask_id":"1"}', [], { DOT_VERCEL_URL: 'https://x.vercel.app' });
+    assert.match(out, /✓ PASSED \(score: 1\) — numeric price returned/);
+  } finally { globalThis.fetch = orig; }
+});
+
+test('evaluate_result surfaces an error body from the endpoint', async () => {
+  const orig = globalThis.fetch;
+  globalThis.fetch = async () => ({ json: async () => ({ error: 'no active task plan' }) });
+  try {
+    const out = await runTool('evaluate_result', '{"subtask_id":"9"}', [], { DOT_VERCEL_URL: 'https://x.vercel.app' });
+    assert.match(out, /evaluate_result error: no active task plan/);
+  } finally { globalThis.fetch = orig; }
 });
