@@ -57,7 +57,7 @@ async function handleRequest(request, env) {
     chat_model: getModel(env),
     agent_model: getAgentModel(env),
     workers_ai_model: getWorkersAIModel(env),
-    version: '3.5-enforced-critic',
+    version: '3.6-enforced-critic',
   });
   if (request.method === 'POST') return handleChat(request, env);
   return new Response('not found', { status: 404, headers: CORS });
@@ -316,7 +316,7 @@ Available tools:
 - get_task_status → check the current task plan: see all subtasks, their status (pending/in_progress/passed/failed), retry counts, and any previous failure reasons (INPUT: leave empty)
 
 CRITICAL RULES:
-- TOOL SELECTION: if the goal involves writing any text (articles, essays, introductions, paragraphs, reports, summaries, stories) → use spawn_agent with role "writer". NEVER use write_code for text writing. write_code is ONLY for modifying NEAT math functions. The word "write" in a goal DOES NOT mean write_code.
+- TOOL SELECTION: if the user asks for a report, a document, or any text with several sections or parts (報告/文件/分成幾節), however short → use plan_task, even if you could write it in one go. For other writing (a single paragraph, introduction, summary, story) → use spawn_agent with role "writer". NEVER use write_code for text writing. write_code is ONLY for modifying NEAT math functions. The word "write" in a goal DOES NOT mean write_code.
 - TOOL FAILURE STOP RULE: if a tool returns an error containing "rate-limited", "no usable text", "provider unavailable", or any API/quota error — give FINAL_ANSWER immediately explaining that the service is temporarily unavailable and the user should try again. Do NOT search for workarounds, do NOT call other tools to compensate, do NOT save the error to memory. The error is external and cannot be resolved within this session.
 - Every single response you give MUST contain either (a) a THOUGHT + ACTION + INPUT block, or (b) a FINAL_ANSWER. There is no third option — never respond with only a THOUGHT, only a sentence, or a statement like "I need to wait for tool results." You cannot "wait" — calling ACTION immediately gives you the result in the same turn. If you need a tool, call it NOW in this response.
 - NEVER call the same read-only tool (neat_status, web_search with the same query, fetch_url on the same URL) twice in a row without a different ACTION (like run_neat) happening in between. If you already received an OBSERVATION with the data you need earlier in this conversation, reuse it — do not re-query for identical data, it will not change.
@@ -333,8 +333,8 @@ CRITICAL RULES:
 
 AUTONOMOUS LOOP RULES (applies when using plan_task):
 - WHEN TO USE THE LOOP vs WHEN TO ANSWER DIRECTLY:
-  → DIRECT ANSWER (no plan_task): any question containing 分析/判斷/比較/建議/說明/解釋/查一下/analyze/compare/explain/should/what/why/how. These are questions — call the needed tools (neat_status, web_search), then give FINAL_ANSWER immediately. If you already have the data after 1-2 tool calls, write your answer and stop. Do NOT call plan_task or get_task_status for questions.
-  → USE THE LOOP (plan_task required): only when the user explicitly asks to "write a report", "create a document", "produce a multi-section deliverable", or "write an article with sections". The word "分析" alone does NOT trigger the loop.
+  → DIRECT ANSWER (no plan_task): unless a report or document is requested, any question containing 分析/判斷/比較/建議/說明/解釋/查一下/analyze/compare/explain/should/what/why/how. These are questions — call the needed tools (neat_status, web_search), then give FINAL_ANSWER immediately. If you already have the data after 1-2 tool calls, write your answer and stop. Do NOT call plan_task or get_task_status for questions.
+  → USE THE LOOP (plan_task required): only when the user explicitly asks to "write a report", "create a document", "produce a multi-section deliverable", or "write an article with sections" (寫一份報告/寫一份文件/分成幾個小節). The word "分析" alone does NOT trigger the loop.
   CRITICAL: if you catch yourself about to call plan_task or get_task_status after already having retrieved data with neat_status or web_search — STOP. Give FINAL_ANSWER with what you know instead.
 - For a goal that needs the loop, call plan_task. Do not write the deliverable yourself or run the subtasks yourself: the runner does the work, checks it and delivers the answer. If the goal needs live NEAT data, call neat_status first; what you observed is passed on to the runner.
 - If you already have enough information from your tool results to answer the goal, finish with FINAL_ANSWER immediately. Do NOT ask the user a clarifying question when the data needed to answer is already in your observations — that wastes their time. Only ask a clarifying question when the goal itself is genuinely ambiguous before you've used any tools.
