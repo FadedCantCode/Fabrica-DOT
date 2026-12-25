@@ -9,6 +9,7 @@ import assert from 'node:assert/strict';
 
 import worker, {
   parseAgentResponse,
+  keepFirstAction,
   friendlyError,
   getModel,
   getAgentModel,
@@ -107,8 +108,8 @@ test('friendlyError falls back to a generic message and truncates', () => {
 // ── config helpers ──────────────────────────────────────────────────────────
 
 test('model helpers fall back to documented defaults', () => {
-  assert.equal(getModel({}), 'llama-3.3-70b-versatile');
-  assert.equal(getAgentModel({}), 'llama-3.3-70b-versatile');
+  assert.equal(getModel({}), 'openai/gpt-oss-120b');
+  assert.equal(getAgentModel({}), 'openai/gpt-oss-120b');
   assert.equal(getWorkersAIModel({}), '@cf/meta/llama-3.3-70b-instruct-fp8-fast');
   assert.equal(getModel({ GROQ_MODEL_NAME: 'custom' }), 'custom');
 });
@@ -308,4 +309,47 @@ test('/evaluate returns a verdict, and 200 with an error body when the LLM fails
   const bad = await call(async () => { throw new Error('boom'); });
   assert.equal(bad.status, 200);
   assert.match((await bad.json()).error, /boom/);
+});
+
+test('/evaluate accepts a Workers AI reply that is already a parsed object', async () => {
+  const res = await worker.fetch(new Request('https://w/evaluate', {
+    method: 'POST', body: JSON.stringify({ subtask_id: '1', acceptance_criteria: 'a number', result: '42' }),
+  }), { AI: { run: async () => ({ response: { passed: true, score: 1, reason: 'numeric' } }) } });
+  const v = await res.json();
+  assert.equal(v.passed, true);
+  assert.equal(v.reason, 'numeric');
+});
+
+test('keepFirstAction drops steps and answers the model imagined after its first action', () => {
+  const r = keepFirstAction('THOUGHT: plan\nACTION: plan_task\nINPUT: my goal\n\nTHOUGHT: done\nACTION: get_task_status\nINPUT:\n\nFINAL_ANSWER: made up');
+  assert.equal(r, 'THOUGHT: plan\nACTION: plan_task\nINPUT: my goal');
+  const final = 'THOUGHT: I know\nFINAL_ANSWER: 42';
+  assert.equal(keepFirstAction(final), final);
+  const mention = 'FINAL_ANSWER: use this format\nACTION: x';
+  assert.equal(keepFirstAction(mention), mention);
+});
+
+test('agent runs the tool even when the reply also contains a FINAL_ANSWER', async () => {
+  const replies = ['THOUGHT: x\nACTION: remember\nINPUT: likes tea\nFINAL_ANSWER: imagined', 'FINAL_ANSWER: real'];
+  const res = await worker.fetch(new Request('https://w/agent', { method: 'POST', body: JSON.stringify({ goal: 'g' }) }),
+    { AI: { run: async () => ({ response: replies.shift() }) } });
+  const d = await res.json();
+  assert.equal(d.final_answer, 'real');
+  assert.deepEqual(d.memory, ['likes tea']);
+});
+
+test('gpt-oss calls leave room for reasoning tokens; other models are untouched', async () => {
+  const bodies = [];
+  await withFetch(async (_url, opts) => {
+    bodies.push(JSON.parse(opts.body));
+    return { json: async () => ({ choices: [{ message: { content: 'hi' } }] }) };
+  }, async () => {
+    const chat = (env) => worker.fetch(new Request('https://w/', { method: 'POST', body: '{"messages":[]}' }), { GROQ_API_KEY: 'k', ...env });
+    await chat({});
+    await chat({ GROQ_MODEL_NAME: 'other' });
+  });
+  assert.equal(bodies[0].reasoning_effort, 'low');
+  assert.equal(bodies[0].max_tokens, 1300);
+  assert.equal(bodies[1].reasoning_effort, undefined);
+  assert.equal(bodies[1].max_tokens, 300);
 });

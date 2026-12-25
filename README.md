@@ -51,7 +51,7 @@ evolution is just another thing the agent (or you, via slash commands) can do.
 | Backend | Vercel serverless (Python/FastAPI) |
 | Agent + chat runtime | Cloudflare Worker (ES Modules) |
 | State | Upstash Redis (NEAT population state, chat history) |
-| Primary LLM | Groq (`llama-3.3-70b-versatile`) |
+| Primary LLM | Groq (`openai/gpt-oss-120b`) |
 | Fallback LLM | Cloudflare Workers AI (`@cf/meta/llama-3.3-70b-instruct-fp8-fast`), native binding, no external fetch |
 | Web search | Tavily API |
 | Self-improvement | GitHub REST API (commits directly to this repo) |
@@ -142,8 +142,8 @@ garbled goal.
 | Var | Purpose |
 |---|---|
 | `GROQ_API_KEY` | Primary LLM provider |
-| `GROQ_MODEL_NAME` | Chat model (default `llama-3.3-70b-versatile`) |
-| `AGENT_MODEL_NAME` | Agent reasoning model (default `llama-3.3-70b-versatile`) |
+| `GROQ_MODEL_NAME` | Chat model (default `openai/gpt-oss-120b`) |
+| `AGENT_MODEL_NAME` | Agent reasoning model (default `openai/gpt-oss-120b`) |
 | `WORKERS_AI_MODEL` | Fallback model (default `@cf/meta/llama-3.3-70b-instruct-fp8-fast`) |
 | `TAVILY_API_KEY` | Web search |
 | `DOT_VERCEL_URL` | URL of the Vercel deployment, so the Worker can call back into it |
