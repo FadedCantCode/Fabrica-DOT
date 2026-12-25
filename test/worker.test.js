@@ -353,3 +353,108 @@ test('gpt-oss calls leave room for reasoning tokens; other models are untouched'
   assert.equal(bodies[1].reasoning_effort, undefined);
   assert.equal(bodies[1].max_tokens, 300);
 });
+
+// ── planned tasks: code runs every subtask and requires the Critic to pass it ─
+
+// Drives /agent with a fake task API. `subagent` answers sub-agent calls and
+// `critic` returns verdicts; both get the subtask and its attempt number (from 1).
+async function runPlanned({ subtasks, subagent, critic, assemble }) {
+  const tries = {};
+  const critics = {};
+  let current;
+  const log = [];
+  const env = { ...ENV, AI: { run: async (_m, { messages }) => {
+    const sys = messages[0].content;
+    if (/task planner/.test(sys)) return { response: { goal: 'g', subtasks } };
+    if (/You assemble/.test(sys)) { log.push('assemble'); return { response: assemble || 'ASSEMBLED' }; }
+    if (/^You are a specialist sub-agent/.test(sys)) {
+      current = subtasks.find((s) => messages[1].content.startsWith('Task: ' + s.description));
+      tries[current.id] = (tries[current.id] || 0) + 1;
+      return { response: 'FINAL_ANSWER: ' + subagent(current, tries[current.id], messages[1].content) };
+    }
+    return { response: 'THOUGHT: plan\nACTION: plan_task\nINPUT: g\nFINAL_ANSWER: skipped everything' };
+  } } };
+  let data;
+  await withFetch(async (url, opts) => {
+    const body = JSON.parse(opts.body);
+    if (url.endsWith('/evaluate')) {
+      const id = body.subtask_id;
+      critics[id] = (critics[id] || 0) + 1;
+      return { json: async () => critic(id, critics[id]) };
+    }
+    return { json: async () => ({ ok: true }) };
+  }, async () => {
+    const res = await worker.fetch(new Request('https://w/agent', { method: 'POST', body: JSON.stringify({ goal: 'write a report' }) }), env);
+    data = await res.json();
+  });
+  return { data, tries, critics, log };
+}
+
+const PASS = { passed: true, score: 1, reason: 'ok' };
+const FAIL = { passed: false, score: 0.2, reason: 'too vague' };
+const two = [
+  { id: '1', description: 'part one', acceptance_criteria: 'c1' },
+  { id: '2', description: 'part two', acceptance_criteria: 'c2' },
+];
+
+test('a planned task runs and checks every subtask before answering', async () => {
+  const { data, tries, critics } = await runPlanned({ subtasks: two, subagent: (s) => 'text ' + s.id, critic: () => PASS });
+  assert.deepEqual(tries, { 1: 1, 2: 1 });
+  assert.deepEqual(critics, { 1: 1, 2: 1 });
+  assert.equal(data.final_answer, 'ASSEMBLED');
+  assert.deepEqual(data.task, { complete: true, passed: 2, total: 2 });
+  assert.equal(data.model_calls, 7); // agent, planner, 2 sub-agents, 2 Critic, assemble
+});
+
+test('a failed subtask is retried with the Critic reason', async () => {
+  let brief;
+  const { data, tries } = await runPlanned({
+    subtasks: two,
+    subagent: (s, n, prompt) => { if (s.id === '1' && n === 2) brief = prompt; return 'x'; },
+    critic: (id, n) => (id === '1' && n === 1 ? FAIL : PASS),
+  });
+  assert.equal(tries[1], 2);
+  assert.match(brief, /Failed because: too vague/);
+  assert.equal(data.task.complete, true);
+});
+
+test('out of retries: independent work continues, dependents are skipped, answer says so', async () => {
+  const { data, tries } = await runPlanned({
+    subtasks: [two[0], { ...two[1], depends_on: [1] }, { id: '3', description: 'part three', acceptance_criteria: 'c3' }],
+    subagent: (s) => 'text ' + s.id,
+    critic: (id) => (id === '1' ? FAIL : PASS),
+  });
+  assert.deepEqual(tries, { 1: 3, 3: 1 });
+  assert.deepEqual(data.task, { complete: false, passed: 1, total: 3 });
+  assert.match(data.final_answer, /沒有全部完成/);
+  assert.match(data.final_answer, /part one（試了 3 次仍未通過檢驗：too vague/);
+  assert.match(data.final_answer, /part two（需要先完成子任務 1/);
+  assert.match(data.final_answer, /text 3/);
+  assert.doesNotMatch(data.final_answer, /text 1/);
+});
+
+test('a Critic that keeps erroring stops the run without claiming success', async () => {
+  const { data, tries, critics } = await runPlanned({ subtasks: two, subagent: () => 'x', critic: () => ({ error: 'down' }) });
+  assert.deepEqual(tries, { 1: 1 });
+  assert.deepEqual(critics, { 1: 2 });
+  assert.equal(data.task.complete, false);
+  assert.match(data.final_answer, /Critic）持續出錯/);
+  assert.match(data.final_answer, /part two（尚未開始）/);
+});
+
+test('the usage limit ends a long run with a partial result', async () => {
+  const many = [1, 2, 3, 4, 5].map((n) => ({ id: String(n), description: 'part ' + 'abcde'[n - 1], acceptance_criteria: 'c' }));
+  const { data } = await runPlanned({ subtasks: many, subagent: (s) => 'text ' + s.id, critic: () => FAIL });
+  assert.ok(data.model_calls <= 25, String(data.model_calls));
+  assert.equal(data.task.complete, false);
+  assert.match(data.final_answer, /用量上限/);
+});
+
+test('an answer that never plans is returned as before', async () => {
+  const res = await worker.fetch(new Request('https://w/agent', { method: 'POST', body: JSON.stringify({ goal: 'hi' }) }),
+    { AI: { run: async () => ({ response: 'FINAL_ANSWER: hello' }) } });
+  const d = await res.json();
+  assert.equal(d.final_answer, 'hello');
+  assert.equal(d.task, null);
+  assert.equal(d.model_calls, 1);
+});

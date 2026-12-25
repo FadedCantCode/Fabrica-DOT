@@ -57,7 +57,7 @@ async function handleRequest(request, env) {
     chat_model: getModel(env),
     agent_model: getAgentModel(env),
     workers_ai_model: getWorkersAIModel(env),
-    version: '3.4-task-critic',
+    version: '3.5-enforced-critic',
   });
   if (request.method === 'POST') return handleChat(request, env);
   return new Response('not found', { status: 404, headers: CORS });
@@ -108,7 +108,9 @@ async function callWorkersAI(messages, maxTokens, env) {
 // ── 統一入口:Groq 優先(快),失敗自動 fallback 到 Workers AI ──
 async function callLLM(messages, maxTokens, temp, modelOverride, env) {
   var groqErr = null;
+  if (env.USAGE) env.USAGE.model_calls++;
   if (getKey(env)) {
+    if (env.USAGE) env.USAGE.subrequests++;
     try {
       var text = await callGroq(messages, maxTokens, temp, modelOverride, env);
       return { text: text, provider: 'groq' };
@@ -199,16 +201,20 @@ function parsePlan(text) {
   });
   if (!arr) return [];
   var out = [];
-  for (var i = 0; i < arr.length; i++) {
+  var seen = {};
+  for (var i = 0; i < arr.length && out.length < 5; i++) {
     var it = arr[i] || {};
     var criteria = it.acceptance_criteria || it.criteria || it.description || it.task || '';
     if (!criteria) continue;
+    var id = String(it.id || (out.length + 1));
+    while (seen[id]) id += 'b';
+    seen[id] = true;
     out.push({
-      id: String(it.id || (out.length + 1)),
+      id: id,
       description: String(it.description || it.task || criteria),
-      depends_on: Array.isArray(it.depends_on) ? it.depends_on : [],
+      depends_on: Array.isArray(it.depends_on) ? it.depends_on.map(String) : [],
       acceptance_criteria: String(criteria),
-      max_retries: Number(it.max_retries) || 3,
+      max_retries: Math.max(1, Math.min(3, Math.floor(Number(it.max_retries)) || 3)),
       status: 'pending',
       retries: 0,
       result: null,
@@ -306,10 +312,8 @@ Available tools:
 - run_neat     → run N *additional* NEAT generations on top of whatever has already run (INPUT: a number, e.g. 150 means run 150 new generations, NOT reach generation 150)
 - write_code   → propose ONE specific change to the NEAT evolution TASKS (the math functions being evolved). NEVER use this for any writing task — articles, essays, introductions, reports, summaries, paragraphs. The word "write" in a user request does NOT mean use write_code. This tool has NOTHING to do with writing text. It can ONLY modify the NEAT TASKS dictionary (Python math functions). It will fail for any other use. IMPORTANT: this tool now only CREATES A PROPOSAL — it does NOT commit or deploy anything by itself. A human must separately approve it before it takes effect. Never say in FINAL_ANSWER that a change has been "made," "applied," or "deployed" after calling this — say a proposal was created and is awaiting human approval. Your INPUT is passed as a *hint/diagnosis* to a separate process that decides the actual concrete change — it is NOT a literal instruction guaranteed to be followed exactly. Your FINAL_ANSWER must describe what the OBSERVATION actually reports happened, not what you originally asked for in INPUT. (INPUT: your diagnosis of what problem to address, e.g. "task b plateaued at gen X, needs more complexity")
 - remember     → save an important fact for future conversations (INPUT: the fact, short and specific)
-- plan_task    → break a complex goal into structured subtasks with explicit acceptance criteria; stores the plan in Redis so all tools can reference it (INPUT: the goal as a plain string)
+- plan_task    → hand a complex goal to the task runner. It breaks the goal into subtasks with acceptance criteria, carries out each one, has the Critic check every result, retries failures, and returns the finished deliverable to the user (INPUT: the full goal as a plain string, including any facts or data the work needs)
 - get_task_status → check the current task plan: see all subtasks, their status (pending/in_progress/passed/failed), retry counts, and any previous failure reasons (INPUT: leave empty)
-- submit_result   → record the output of a completed subtask so the Critic can evaluate it (INPUT: {"subtask_id":"1","result":"..."})
-- evaluate_result → run the Critic: compare a subtask's result against its acceptance_criteria and get a pass/fail score with reason; if failed, the reason is stored so the next spawn_agent attempt can learn from it (INPUT: {"subtask_id":"1"})
 
 CRITICAL RULES:
 - TOOL SELECTION: if the goal involves writing any text (articles, essays, introductions, paragraphs, reports, summaries, stories) → use spawn_agent with role "writer". NEVER use write_code for text writing. write_code is ONLY for modifying NEAT math functions. The word "write" in a goal DOES NOT mean write_code.
@@ -327,21 +331,12 @@ CRITICAL RULES:
 - If the goal requires a real-world action none of your tools can actually perform (e.g. "generate real traffic to a URL", "actually post this", "get me followers") — say so plainly in FINAL_ANSWER and offer what you CAN produce instead (a draft, a guide, a plan). Do not call unrelated tools to fill the gap, and do not write a FINAL_ANSWER that frames an unrelated tool's result as progress on a goal it has nothing to do with.
 - Before every ACTION after the first, check whether it actually serves the original goal. If you notice you've drifted into actions unrelated to what was asked (this happens more on weaker fallback models over multi-step goals), stop drifting and either return to the goal or give a FINAL_ANSWER explaining what you could and couldn't do — never let an unrelated action's result get folded into the answer as if it were relevant.
 
-AUTONOMOUS LOOP RULES (applies when using plan_task / spawn_agent / evaluate_result):
+AUTONOMOUS LOOP RULES (applies when using plan_task):
 - WHEN TO USE THE LOOP vs WHEN TO ANSWER DIRECTLY:
-  → DIRECT ANSWER (no plan_task, no submit_result, no evaluate_result): any question containing 分析/判斷/比較/建議/說明/解釋/查一下/analyze/compare/explain/should/what/why/how. These are questions — call the needed tools (neat_status, web_search), then give FINAL_ANSWER immediately. If you already have the data after 1-2 tool calls, write your answer and stop. Do NOT call plan_task, get_task_status, submit_result, or evaluate_result for questions.
+  → DIRECT ANSWER (no plan_task): any question containing 分析/判斷/比較/建議/說明/解釋/查一下/analyze/compare/explain/should/what/why/how. These are questions — call the needed tools (neat_status, web_search), then give FINAL_ANSWER immediately. If you already have the data after 1-2 tool calls, write your answer and stop. Do NOT call plan_task or get_task_status for questions.
   → USE THE LOOP (plan_task required): only when the user explicitly asks to "write a report", "create a document", "produce a multi-section deliverable", or "write an article with sections". The word "分析" alone does NOT trigger the loop.
   CRITICAL: if you catch yourself about to call plan_task or get_task_status after already having retrieved data with neat_status or web_search — STOP. Give FINAL_ANSWER with what you know instead.
-- ALWAYS start a new complex goal by calling plan_task FIRST. Before calling submit_result or evaluate_result, verify via get_task_status that the active plan's goal matches the CURRENT task. If get_task_status shows a plan for a different or previous goal, call plan_task to replace it — never evaluate results against the wrong plan's criteria.
-- The correct order for a complex goal is: plan_task → for each subtask: [web_search/fetch if data needed] → spawn_agent (pass data IN the task) → submit_result → evaluate_result → if failed and retries remain: spawn_agent again with previous failure reason → repeat until passed or max_retries hit.
-- submit_result MUST come before evaluate_result for the same subtask_id. Never call evaluate_result on a subtask that has not been submitted yet.
-- Never skip evaluate_result after submit_result. You cannot know if a subtask passed without running the Critic.
-- If evaluate_result returns failed and retries remain, the next spawn_agent INPUT must include the previous_attempts array with the failure_reason. Do not repeat the exact same approach that already failed.
-- If evaluate_result says "Retries remaining: N" where N > 0, you MUST call spawn_agent again. You are not allowed to give up or give a FINAL_ANSWER while retries remain — doing so ignores a direct instruction from the system.
-- If a subtask exceeds max_retries (retries_remaining reaches 0), THEN stop and give a FINAL_ANSWER explaining which subtask failed and why.
-- check get_task_status before starting execution to avoid re-running subtasks that already passed in a previous turn.
-- NEVER give a FINAL_ANSWER until get_task_status shows ALL subtasks as "passed". Delivering early — before every subtask has been evaluated and confirmed passed — is the same failure as not running the Critic at all. The whole point of the loop is that the user gets the result only after it has passed every acceptance criterion.
-- When ALL subtasks are passed, your FINAL_ANSWER must present the ACTUAL DELIVERABLE CONTENT — the written analysis, the report, the comparison text — in full. Never give a meta-commentary like "the analysis has been written" or "the task is complete". Give the user the thing itself.
+- For a goal that needs the loop, call plan_task. Do not write the deliverable yourself or run the subtasks yourself: the runner does the work, checks it and delivers the answer. If the goal needs live NEAT data, call neat_status first; what you observed is passed on to the runner.
 - If you already have enough information from your tool results to answer the goal, finish with FINAL_ANSWER immediately. Do NOT ask the user a clarifying question when the data needed to answer is already in your observations — that wastes their time. Only ask a clarifying question when the goal itself is genuinely ambiguous before you've used any tools.
 - Every ACTION must make concrete progress (search, fetch, spawn, evolve, write, check status, or remember). If no tool can help, skip straight to FINAL_ANSWER.
 - When done, write:
@@ -422,9 +417,178 @@ async function runSubagentLoop(role, task, prevAttempts, env) {
   return lastAsst || 'Sub-agent exhausted steps without a final answer.';
 }
 
+// Ask the planner LLM for subtasks and store the plan. Returns { plan, message };
+// plan is missing when planning failed and message says why.
+async function createPlan(input, env) {
+  var VERCEL_URL = env.DOT_VERCEL_URL || '';
+  if (env.USAGE) env.USAGE.subrequests++;
+  if (!VERCEL_URL) return { message: 'plan_task unavailable (set DOT_VERCEL_URL)' };
+  try {
+    var goal = String(input || '').slice(0, 800);
+    // ask LLM to produce a structured plan
+    var planResult = await callLLM([
+      { role: 'system', content: `You are a task planner. Given a goal, decompose it into 2-5 concrete subtasks.
+Respond ONLY with valid JSON (no markdown) in this exact shape:
+{
+  "goal": "<original goal>",
+  "subtasks": [
+  {
+    "id": "1",
+    "description": "<what to do>",
+    "depends_on": [],
+    "acceptance_criteria": "<a concrete, machine-checkable condition that proves this subtask is done>",
+    "max_retries": 3
+  }
+  ]
+}
+acceptance_criteria must be specific and verifiable — not "done well" but "contains X" or "answers Y" or "length > Z words".` },
+      { role: 'user', content: 'Goal: ' + goal }
+    ], 800, 0.3, null, env);
+    var rawPlan = (planResult && typeof planResult.text === 'string' && planResult.text.trim())
+      ? planResult.text
+      : null;
+    if (!rawPlan) {
+      return { message: 'plan_task error: LLM returned no usable text (provider=' + (planResult && planResult.provider || 'unknown') +
+             '). Groq may be rate-limited — try again shortly or check /status.' };
+    }
+    var subtasks = parsePlan(rawPlan);
+    if (!subtasks.length) return { message: 'plan_task error: could not derive subtasks from the goal — restate it more concretely.' };
+    var plan = { goal: goal, subtasks: subtasks, created_at: Date.now() };
+    var r = await fetch(VERCEL_URL + '/api/task', {
+      method: 'POST',
+      headers: {'Content-Type':'application/json'},
+      body: JSON.stringify(plan)
+    });
+    var d = await r.json();
+    if (!d.ok) return { message: 'plan_task error: ' + JSON.stringify(d) };
+    return {
+      plan: plan,
+      message: 'Plan created with ' + plan.subtasks.length + ' subtasks:\n' +
+        plan.subtasks.map(function(s){ return '  ['+s.id+'] '+s.description+'\n      ✓ criteria: '+s.acceptance_criteria; }).join('\n')
+    };
+  } catch(e) { return { message: 'plan_task error: ' + e }; }
+}
+
+// Limits for one planned task. Workers Free allows 50 external subrequests per
+// request, and one attempt can use about 12 (5 sub-agent steps with a tool call
+// each, plus submit and evaluate). Groq's free tier allows 100 calls a day.
+var MAX_TASK_SUBREQUESTS = 34; // no new attempt starts past this
+var MAX_TASK_MODEL_CALLS = 24;
+
+async function postTask(path, body, env) {
+  env.USAGE.subrequests++;
+  var r = await fetch(env.DOT_VERCEL_URL + path, {
+    method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body)
+  });
+  return r.json();
+}
+
+// Ask the Critic about a submitted result, trying once more if the call itself fails.
+async function judge(subtaskId, env) {
+  var verdict;
+  for (var i = 0; i < 2; i++) {
+    env.USAGE.model_calls++; // the Critic LLM runs in a separate /evaluate request
+    try { verdict = await postTask('/api/task/evaluate', { subtask_id: subtaskId }, env); }
+    catch (e) { verdict = { error: String(e) }; }
+    if (!verdict.error) return verdict;
+  }
+  return verdict;
+}
+
+// Carry out a stored plan. Code, not the model, decides what counts as done: a
+// subtask is done only once the Critic passes it. Work stops when a subtask is
+// out of retries (others that don't depend on it still run), when a service keeps
+// failing, or at the limits above; the answer then says what is missing.
+async function runPlan(plan, goal, background, steps, env) {
+  var done = {};      // id → result the Critic passed
+  var problems = {};  // id → why it isn't done
+  var stopped = '';
+
+  for (var i = 0; i < plan.subtasks.length && !stopped; i++) {
+    var st = plan.subtasks[i];
+    var unmet = st.depends_on.filter(function(d) { return problems[d]; });
+    if (unmet.length) { problems[st.id] = '需要先完成子任務 ' + unmet.join('、'); continue; }
+
+    var earlier = plan.subtasks.filter(function(x) { return done[x.id]; }).map(function(x) {
+      return '[' + x.id + '] ' + x.description + '\n' + done[x.id].slice(0, 2000);
+    }).join('\n\n');
+    var brief = st.description +
+      '\n\nYour result must meet this acceptance criterion: ' + st.acceptance_criteria +
+      '\n\nThis is one part of a larger goal; do only this part, in the language of the goal.\nGoal: ' + goal +
+      (plan.goal !== goal ? '\nGoal as planned: ' + plan.goal : '') +
+      (background ? '\n\nBackground:' + background : '') +
+      (earlier ? '\n\nParts already finished:\n' + earlier : '');
+    var attempts = [];
+
+    for (var n = 0; n < st.max_retries; n++) {
+      if (env.USAGE.subrequests > MAX_TASK_SUBREQUESTS || env.USAGE.model_calls >= MAX_TASK_MODEL_CALLS) {
+        stopped = '已達到單次執行的用量上限';
+        break;
+      }
+      steps.push({ type: 'step', thought: '', action: 'spawn_agent', input: '[' + st.id + '] ' + st.description + (n ? '（重試 ' + n + '）' : '') });
+      var result;
+      try {
+        result = await runSubagentLoop('specialist', brief, attempts, env);
+        steps.push({ type: 'observation', tool: 'spawn_agent', result: result });
+        var saved = await postTask('/api/task/result', { subtask_id: st.id, result: result }, env);
+        if (!saved.ok) throw new Error(saved.error || 'result was not stored');
+      } catch (e) {
+        steps.push({ type: 'error', content: String(e) });
+        stopped = '執行時服務出錯：' + String(e && e.message || e).slice(0, 200);
+        break;
+      }
+
+      steps.push({ type: 'step', thought: '', action: 'evaluate_result', input: '[' + st.id + '] ' + st.acceptance_criteria });
+      var verdict = await judge(st.id, env);
+      if (verdict.error) {
+        steps.push({ type: 'error', content: String(verdict.error) });
+        stopped = '檢驗服務（Critic）持續出錯，成果無法確認：' + String(verdict.error).slice(0, 200);
+        break;
+      }
+      steps.push({ type: 'observation', tool: 'evaluate_result', result: (verdict.passed ? '✓ PASSED' : '✗ FAILED') + ' (score: ' + verdict.score + ') — ' + verdict.reason });
+      if (verdict.passed) { done[st.id] = result; break; }
+      attempts.push({ output: result, failure_reason: verdict.reason });
+    }
+
+    if (!done[st.id]) {
+      problems[st.id] = stopped || '試了 ' + attempts.length + ' 次仍未通過檢驗：' + (attempts.length ? attempts[attempts.length - 1].failure_reason : '');
+    }
+  }
+
+  var finished = plan.subtasks.filter(function(x) { return done[x.id]; });
+  var parts = finished.map(function(x) { return done[x.id]; });
+  var out = { complete: finished.length === plan.subtasks.length, passed: finished.length, total: plan.subtasks.length, provider: null };
+
+  if (!out.complete) {
+    out.answer = '⚠️ 這個任務沒有全部完成：' + out.total + ' 個子任務中有 ' + out.passed + ' 個通過檢驗。\n\n未完成：\n' +
+      plan.subtasks.filter(function(x) { return !done[x.id]; }).map(function(x) {
+        return '- ' + x.description + '（' + (problems[x.id] || '尚未開始') + '）';
+      }).join('\n') +
+      (parts.length ? '\n\n已通過檢驗的部分：\n\n' + parts.join('\n\n') : '');
+    return out;
+  }
+
+  out.answer = parts.join('\n\n');
+  // Long results are joined as they are, so that a token limit can't cut them short.
+  if (parts.length > 1 && out.answer.length <= 4000) {
+    try {
+      var res = await callLLM([
+        { role: 'system', content: 'You assemble finished, already checked parts into the deliverable the user asked for. Keep the wording and every fact of the parts. Add only structure such as headings. Leave out a part only if it was preparation for a later part that already contains it. Return only the deliverable, in the language of the goal.' },
+        { role: 'user', content: 'Goal: ' + goal + '\n\nParts:\n\n' + finished.map(function(x) { return '[' + x.description + ']\n' + done[x.id]; }).join('\n\n') }
+      ], 2000, 0.1, null, env);
+      out.answer = res.text.replace(/^\s*FINAL_ANSWER:\s*/i, '').trim() || out.answer;
+      out.provider = res.provider;
+    } catch (e) { /* the joined parts are already a complete answer */ }
+  }
+  return out;
+}
+
+var NO_FETCH_TOOLS = { remember: 1, think: 1, spawn_agent: 1, plan_task: 1 };
+
 async function runTool(name, input, memoryRef, env) {
   var TAVILY_KEY = env.TAVILY_API_KEY || '';
   var VERCEL_URL = env.DOT_VERCEL_URL || '';
+  if (env.USAGE && !NO_FETCH_TOOLS[name]) env.USAGE.subrequests++;
 
   if (name === 'remember') {
     var fact = String(input || '').trim();
@@ -485,51 +649,7 @@ async function runTool(name, input, memoryRef, env) {
     } catch(e) { return 'spawn_agent error: ' + e; }
   }
 
-  if (name === 'plan_task') {
-    if (!VERCEL_URL) return 'plan_task unavailable (set DOT_VERCEL_URL)';
-    try {
-      var goal = String(input || '').slice(0, 800);
-      // ask LLM to produce a structured plan
-      var planResult = await callLLM([
-        { role: 'system', content: `You are a task planner. Given a goal, decompose it into 2-5 concrete subtasks.
-Respond ONLY with valid JSON (no markdown) in this exact shape:
-{
-  "goal": "<original goal>",
-  "subtasks": [
-    {
-      "id": "1",
-      "description": "<what to do>",
-      "depends_on": [],
-      "acceptance_criteria": "<a concrete, machine-checkable condition that proves this subtask is done>",
-      "max_retries": 3
-    }
-  ]
-}
-acceptance_criteria must be specific and verifiable — not "done well" but "contains X" or "answers Y" or "length > Z words".` },
-        { role: 'user', content: 'Goal: ' + goal }
-      ], 800, 0.3, null, env);
-      var rawPlan = (planResult && typeof planResult.text === 'string' && planResult.text.trim())
-        ? planResult.text
-        : null;
-      if (!rawPlan) {
-        return 'plan_task error: LLM returned no usable text (provider=' + (planResult && planResult.provider || 'unknown') +
-               '). Groq may be rate-limited — try again shortly or check /status.';
-      }
-      var subtasks = parsePlan(rawPlan);
-      if (!subtasks.length) return 'plan_task error: could not derive subtasks from the goal — restate it more concretely.';
-      var plan = { goal: goal, subtasks: subtasks, created_at: Date.now() };
-      var r = await fetch(VERCEL_URL + '/api/task', {
-        method: 'POST',
-        headers: {'Content-Type':'application/json'},
-        body: JSON.stringify(plan)
-      });
-      var d = await r.json();
-      return d.ok
-        ? 'Plan created with ' + plan.subtasks.length + ' subtasks:\n' +
-          plan.subtasks.map(function(s){ return '  ['+s.id+'] '+s.description+'\n      ✓ criteria: '+s.acceptance_criteria; }).join('\n')
-        : 'plan_task error: ' + JSON.stringify(d);
-    } catch(e) { return 'plan_task error: ' + e; }
-  }
+  if (name === 'plan_task') return (await createPlan(input, env)).message;
 
   if (name === 'get_task_status') {
     if (!VERCEL_URL) return 'get_task_status unavailable (set DOT_VERCEL_URL)';
@@ -657,6 +777,7 @@ async function handleAgent(request, env) {
   var memory  = Array.isArray(body.memory)  ? body.memory.slice()  : [];  // mutable copy
   var history = Array.isArray(body.history) ? body.history.slice(-8) : []; // recent turns
   if (!goal) return json({ error: 'goal required' }, 400);
+  env = Object.create(env, { USAGE: { value: { model_calls: 0, subrequests: 0 } } }); // 只計這次請求的用量
 
   var memBlock = memory.length
     ? '\n\n[Memory]\n' + memory.map(function(m, i) { return (i + 1) + '. ' + m; }).join('\n')
@@ -679,6 +800,7 @@ async function handleAgent(request, env) {
   var formatRetry = 0;
   var AGENT_MODEL = getAgentModel(env);
   var usedProvider = null;
+  var task = null;
 
   for (var i = 0; i < MAX_STEPS; i++) {
     var response;
@@ -739,7 +861,7 @@ async function handleAgent(request, env) {
         role: 'user',
         content: 'INVALID — your response had no ACTION line. There is no "waiting" step; calling ACTION gives you the result immediately in this same exchange. Respond with EXACTLY this structure now, using a real tool:\n' +
                  'THOUGHT: <short reasoning>\n' +
-                 'ACTION: <one of: web_search, fetch_url, spawn_agent, neat_status, run_neat, write_code, remember>\n' +
+                 'ACTION: <one of: web_search, fetch_url, spawn_agent, plan_task, neat_status, run_neat, write_code, remember>\n' +
                  'INPUT: <the input>\n' +
                  'Do not write anything else. Try again now.'
       });
@@ -756,6 +878,27 @@ async function handleAgent(request, env) {
       }
     } else {
       thinkStreak = 0;
+    }
+
+    // 計畫建立後就由程式接手:每個子任務都要通過 Critic 才會有完整答案,
+    // 模型沒有機會跳過檢驗或提早作答。
+    if (action === 'plan_task') {
+      var planned = await createPlan(input, env);
+      steps.push({ type: 'observation', tool: 'plan_task', result: planned.message });
+      if (planned.plan) {
+        var background = (memBlock + histBlock).slice(-2000) + steps.filter(function(s) {
+          return s.type === 'observation' && s.tool !== 'plan_task';
+        }).map(function(s) { return '\n\n[' + s.tool + ' result]\n' + String(s.result).slice(0, 1500); }).join('');
+        task = await runPlan(planned.plan, goal, background, steps, env);
+        finalAnswer = task.answer;
+        usedProvider = task.provider || usedProvider;
+        break;
+      }
+      lastAction = action;
+      lastInput = input;
+      messages.push({ role: 'assistant', content: response });
+      messages.push({ role: 'user', content: 'OBSERVATION: ' + planned.message.slice(0, 1500) });
+      continue;
     }
 
     var observation;
@@ -791,7 +934,11 @@ async function handleAgent(request, env) {
     }
   }
 
-  return json({ ok: true, goal: goal, steps: steps, final_answer: finalAnswer, memory: memory, provider: usedProvider });
+  return json({
+    ok: true, goal: goal, steps: steps, final_answer: finalAnswer, memory: memory, provider: usedProvider,
+    model_calls: env.USAGE.model_calls,
+    task: task && { complete: task.complete, passed: task.passed, total: task.total },
+  });
 }
 
 // ── Meta (self-improve analysis) ─────────────────────────────
@@ -833,7 +980,7 @@ async function handleEvaluate(request, env) {
   try {
     var body = await request.json();
     var criteria  = String(body.acceptance_criteria || '').slice(0, 600);
-    var result    = String(body.result || '').slice(0, 1200);
+    var result    = String(body.result || '').slice(0, 6000);
     var subtaskId = String(body.subtask_id || '?');
 
     var evalResult = await callLLM([
