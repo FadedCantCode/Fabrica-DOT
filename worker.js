@@ -16,12 +16,12 @@ function json(data, status) {
 }
 
 function getModel(env) {
-  return env.GROQ_MODEL_NAME || 'llama-3.3-70b-versatile';
+  return env.GROQ_MODEL_NAME || 'openai/gpt-oss-120b';
 }
 
 function getAgentModel(env) {
   // Agent 需要更強的推理能力,預設用 70B,即使 chat 用小模型也不受影響
-  return env.AGENT_MODEL_NAME || 'llama-3.3-70b-versatile';
+  return env.AGENT_MODEL_NAME || 'openai/gpt-oss-120b';
 }
 
 function getKey(env) {
@@ -57,7 +57,7 @@ async function handleRequest(request, env) {
     chat_model: getModel(env),
     agent_model: getAgentModel(env),
     workers_ai_model: getWorkersAIModel(env),
-    version: '3.3-task-critic',
+    version: '3.4-task-critic',
   });
   if (request.method === 'POST') return handleChat(request, env);
   return new Response('not found', { status: 404, headers: CORS });
@@ -65,19 +65,29 @@ async function handleRequest(request, env) {
 
 // ── Groq ─────────────────────────────────────────────────────
 async function callGroq(messages, maxTokens, temp, modelOverride, env) {
+  var model = modelOverride || getModel(env);
+  var payload = {
+    model: model,
+    messages: messages,
+    max_tokens: maxTokens || 600,
+    temperature: temp !== undefined ? temp : 0.7,
+  };
+  // gpt-oss 是推理模型,推理 token 也算在 max_tokens 裡。上限太小(例如 Critic 的 200)
+  // 會在輸出答案前就用完、拿到空字串,所以降低推理強度並多留空間。
+  if (model.indexOf('openai/gpt-oss') === 0) {
+    payload.reasoning_effort = 'low';
+    payload.max_tokens += 1000;
+  }
   var r = await fetch('https://api.groq.com/openai/v1/chat/completions', {
     method: 'POST',
     headers: { 'Authorization': 'Bearer ' + getKey(env), 'Content-Type': 'application/json' },
-    body: JSON.stringify({
-      model: modelOverride || getModel(env),
-      messages: messages,
-      max_tokens: maxTokens || 600,
-      temperature: temp !== undefined ? temp : 0.7,
-    }),
+    body: JSON.stringify(payload),
   });
   var d = await r.json();
   if (!d.choices) throw new Error('Groq: ' + JSON.stringify(d).slice(0, 200));
-  return d.choices[0].message.content;
+  var content = d.choices[0].message.content;
+  if (!content) throw new Error('Groq: empty content (finish_reason=' + d.choices[0].finish_reason + ')');
+  return content;
 }
 
 // ── Cloudflare Workers AI ────────────────────────────────────
@@ -91,7 +101,8 @@ async function callWorkersAI(messages, maxTokens, env) {
   });
   var text = resp && (resp.response || (resp.result && resp.result.response));
   if (!text) throw new Error('Workers AI: empty response ' + JSON.stringify(resp).slice(0, 150));
-  return text;
+  // 模型輸出 JSON 時,Workers AI 可能直接回傳解析好的物件;呼叫端都預期字串
+  return typeof text === 'string' ? text : JSON.stringify(text);
 }
 
 // ── 統一入口:Groq 優先(快),失敗自動 fallback 到 Workers AI ──
@@ -154,6 +165,19 @@ function parseAgentResponse(response) {
     if (endIdx !== -1) input = input.slice(0, endIdx + 1);
   }
   return { thought: thought, action: action, input: input };
+}
+
+// If an ACTION comes before anything else the model wrote (more steps, or a
+// FINAL_ANSWER based on results it imagined), cut the reply after that first
+// action's INPUT. A reply whose FINAL_ANSWER comes first is returned unchanged.
+function keepFirstAction(response) {
+  var action = response.search(/^[ \t]*ACTION:/im);
+  if (action === -1) return response;
+  var fa = response.indexOf('FINAL_ANSWER:');
+  if (fa !== -1 && fa < action) return response;
+  var rest = response.slice(action).replace(/^[ \t]*ACTION:/i, '');
+  var next = rest.search(/^[ \t]*(?:THOUGHT|ACTION|OBSERVATION|FINAL_ANSWER):/im);
+  return next === -1 ? response : response.slice(0, response.length - rest.length + next).trim();
 }
 
 // ── Task planning + Critic evaluation (pure helpers, exported for tests) ──────
@@ -672,6 +696,10 @@ async function handleAgent(request, env) {
       break;
     }
 
+    // 模型有時會在同一則回覆裡把 ACTION 連同想像的結果和 FINAL_ANSWER 一次寫完。
+    // 這時工具根本沒跑過,所以只保留第一個 ACTION,真的執行它。
+    response = keepFirstAction(response);
+
     if (response.includes('FINAL_ANSWER:')) {
       finalAnswer = response.split('FINAL_ANSWER:').pop().trim();
       steps.push({ type: 'final', content: response });
@@ -835,4 +863,4 @@ Be strict: partial or vague results should score < 0.6 and pass = false.` },
 // The Cloudflare Worker runtime only uses the `export default { fetch }` above;
 // these additional named exports are inert at runtime and exist so the pure
 // helpers can be imported by test/worker.test.js. (Harmless to Cloudflare.)
-export { parseAgentResponse, friendlyError, getModel, getAgentModel, getWorkersAIModel, hasWorkersAI, runTool, parsePlan, parseCriticVerdict };
+export { parseAgentResponse, keepFirstAction, friendlyError, getModel, getAgentModel, getWorkersAIModel, hasWorkersAI, runTool, parsePlan, parseCriticVerdict };

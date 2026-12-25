@@ -294,7 +294,7 @@ CHAT_KEY  = "dot_chat_history"
 SYS_KEY   = "dot_system_prompt"
 MEMORY_KEY = "dot_agent_memory"
 
-GROQ_MODEL        = os.environ.get("GROQ_MODEL", "llama-3.3-70b-versatile")  # 僅作為 Worker 查不到時的顯示用預設值
+GROQ_MODEL        = os.environ.get("GROQ_MODEL", "openai/gpt-oss-120b")  # 僅作為 Worker 查不到時的顯示用預設值
 CHAT_WORKER_URL   = os.environ.get("CHAT_WORKER_URL", "")
 GITHUB_TOKEN      = os.environ.get("GITHUB_TOKEN", "")
 GITHUB_REPO       = os.environ.get("GITHUB_REPO", "")  # "username/repo"
